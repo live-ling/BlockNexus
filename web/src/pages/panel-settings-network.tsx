@@ -431,40 +431,6 @@ export function DdnsCard({ className = '' }: { className?: string }) {
 
 // ---------- frp 客户端托管 ----------
 
-// 每行：名称,本地端口,远程端口[,tcp|udp[,转发地址]]
-// 转发地址（localIP）默认 127.0.0.1；局域网实例填那台机器的内网 IP。
-function serializeProxies(
-  list: { name: string; type: string; localPort: number; remotePort: number; localIP?: string }[],
-): string {
-  return (list || [])
-    .map((p) => {
-      const ip = String(p.localIP || '').trim();
-      const base = `${p.name},${p.localPort},${p.remotePort}`;
-      if (ip && ip !== '127.0.0.1') return `${base},${p.type === 'udp' ? 'udp' : 'tcp'},${ip}`;
-      return p.type === 'udp' ? `${base},udp` : base;
-    })
-    .join('\n');
-}
-
-function parseProxies(
-  text: string,
-): { name: string; type: 'tcp' | 'udp'; localPort: number; remotePort: number; localIP: string }[] {
-  const out: { name: string; type: 'tcp' | 'udp'; localPort: number; remotePort: number; localIP: string }[] = [];
-  for (const raw of String(text || '').split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line) continue;
-    const [name, local, remote, type, ip] = line.split(',').map((s) => s.trim());
-    out.push({
-      name: name || '',
-      localPort: Number(local) || 0,
-      remotePort: Number(remote) || 0,
-      type: type === 'udp' ? 'udp' : 'tcp',
-      localIP: ip || '127.0.0.1',
-    });
-  }
-  return out;
-}
-
 export function FrpCard({ className = '' }: { className?: string }) {
   const { success, error } = useToastHelpers();
   const [cfg, setCfg] = useState<FrpConfig | null>(null);
@@ -473,7 +439,6 @@ export function FrpCard({ className = '' }: { className?: string }) {
   const [busy, setBusy] = useState(false);
   const [sakuraToken, setSakuraToken] = useState('');
   const [authToken, setAuthToken] = useState('');
-  const [proxiesText, setProxiesText] = useState('');
   const [importOpen, setImportOpen] = useState(false);
 
   const load = useCallback(async () => {
@@ -481,7 +446,6 @@ export function FrpCard({ className = '' }: { className?: string }) {
       const r = await getFrp();
       setCfg(r.config);
       setStatus(r);
-      setProxiesText(serializeProxies(r.config.upstream.proxies));
       setLoadErr('');
     } catch (e) {
       setLoadErr(errText(e));
@@ -524,7 +488,8 @@ export function FrpCard({ className = '' }: { className?: string }) {
           serverAddr: cfg.upstream.serverAddr,
           serverPort: cfg.upstream.serverPort,
           authToken,
-          proxies: parseProxies(proxiesText),
+          // 代理列表只由实例详情页的「frp 绑定」维护；这里不传 proxies，
+          // 后端会保留已有列表，避免设置页和实例页各写一份互相覆盖。
         },
       });
       setCfg(r.config);
@@ -656,21 +621,6 @@ export function FrpCard({ className = '' }: { className?: string }) {
               htmlFor="frp-auth"
             >
               <Input id="frp-auth" type="password" value={authToken} onChange={(e) => setAuthToken(e.target.value)} />
-            </Field>
-            <Field
-              label={$('panelSettings.frp.proxies')}
-              hint={$('panelSettings.frp.proxiesHint')}
-              htmlFor="frp-proxies"
-              className="sm:col-span-2"
-            >
-              <textarea
-                id="frp-proxies"
-                rows={3}
-                value={proxiesText}
-                onChange={(e) => setProxiesText(e.target.value)}
-                className="w-full rounded-md border border-input bg-background px-2.5 py-2 font-mono text-[12px] outline-none focus-visible:border-ring"
-                placeholder="survival,25565,30001"
-              />
             </Field>
           </>
         )}

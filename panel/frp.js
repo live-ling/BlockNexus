@@ -209,8 +209,8 @@ function normalizeConfig(input = {}, current = {}) {
         return { error: 'network.frp-tunnels-required' };
       }
     } else {
+      // 代理列表由实例页维护，设置页保存时允许暂时为空；有了实例绑定后再写入 proxies。
       if (!cfg.upstream.serverAddr) return { error: 'network.frp-server-required' };
-      if (!cfg.upstream.proxies.length) return { error: 'network.frp-proxies-required' };
     }
   }
   return { config: cfg };

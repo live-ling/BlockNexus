@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { api, errText, timeago } from '@/lib/api';
 import { $ } from '@/lib/i18n';
+import { safeSparkReportUrl } from '@/lib/spark-url';
 import { useToastHelpers } from '@/lib/toast';
 
 export interface SparkStats {
@@ -360,20 +361,28 @@ export function SparkPanel({
             <p className="text-[11px] text-muted-foreground">{$('sparkPanel.reports')}</p>
             {data.reports.length ? (
               <ul className="mt-1 grid gap-1">
-                {data.reports.map((r) => (
-                  <li key={r.code}>
-                    <a
-                      href={r.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="flex min-w-0 items-center gap-2 rounded-md bg-muted/60 px-2 py-1.5 text-xs hover:bg-muted"
-                    >
+                {data.reports.map((r) => {
+                  const href = safeSparkReportUrl(r.url);
+                  const body = (
+                    <>
                       <ExternalLink className="h-3 w-3 shrink-0 text-muted-foreground" />
                       <span className="font-mono text-foreground">{r.code}</span>
                       <span className="ml-auto shrink-0 text-muted-foreground">{timeago(r.ts)}</span>
-                    </a>
-                  </li>
-                ))}
+                    </>
+                  );
+                  const cls = 'flex min-w-0 items-center gap-2 rounded-md bg-muted/60 px-2 py-1.5 text-xs';
+                  return (
+                    <li key={r.code}>
+                      {href ? (
+                        <a href={href} target="_blank" rel="noreferrer" className={`${cls} hover:bg-muted`}>
+                          {body}
+                        </a>
+                      ) : (
+                        <div className={cls} title={r.url}>{body}</div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             ) : (
               <p className="mt-1 text-xs text-muted-foreground">{$('sparkPanel.noReports')}</p>

@@ -126,6 +126,11 @@ const ERROR_CODES = {
     zh: '请先填写 SMTP 服务器、用户名与密码并保存',
     en: 'Fill in and save the SMTP host, username and password first',
   },
+  'settings.domain-invalid': {
+    status: 400,
+    zh: '公网访问地址格式不正确：请填写域名，或 http(s):// 开头的地址（不要带路径或参数）',
+    en: 'Invalid public address: enter a hostname or an http(s):// URL without a path or query',
+  },
   'settings.admin-email-missing': {
     status: 400,
     zh: '请先在「通知设置」中填写管理员邮箱',

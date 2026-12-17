@@ -1,5 +1,5 @@
 'use strict';
-// 安全审计加固项回归测试（对应 docs/shenji 报告中的两条 P0 修复）
+// 安全审计加固项回归测试（app 级错误兜底、限流表上限及后续审计项）
 //
 //   #5 app 级错误兜底：畸形/超大 body 不得回显堆栈（原先落到 Express 默认处理器，
 //      非 production 下把 SyntaxError 堆栈 + 安装绝对路径回给未认证调用方）
@@ -12,7 +12,7 @@
 
 const path = require('path');
 const express = require('express');
-const { createApi, __setTestHook } = require(path.join(__dirname, '..', 'panel', 'api.js'));
+const { createApi, __setTestHook, normalizePanelDomain } = require(path.join(__dirname, '..', 'panel', 'api.js'));
 const { requestErrorHandler } = require(path.join(__dirname, '..', 'panel', 'http-errors.js'));
 
 let pass = 0;
@@ -326,7 +326,7 @@ function jsonPost(base, p, body, headers = {}) {
 
   // ================= H3 AI baseUrl 的 SSRF 地址守卫 =================
   {
-    const { assertRemoteTargetAllowed } = require(path.join(__dirname, '..', 'panel', 'api.js'));
+    const { assertRemoteTargetAllowed, normalizePanelDomain } = require(path.join(__dirname, '..', 'panel', 'api.js'));
     const allow = (url) => {
       try {
         assertRemoteTargetAllowed(new URL(url));
@@ -413,28 +413,31 @@ function jsonPost(base, p, body, headers = {}) {
     }
   }
 
-  // ================= 回凭据的响应必须禁缓存 =================
-  // Agent token 等价于该服务器的登录凭据。它出现在**响应体**里（URL 上的 ?token=1
-  // 只是个开关、不含秘密），所以真正的泄露面是「响应被浏览器/中间代理缓存下来」。
+  // ================= 回凭据只能走显式 POST 且禁缓存 =================
+  // Agent token 等价于该服务器的登录凭据。不能放 URL query（会进反代日志/浏览器历史），
+  // 只能由真正要用的 UI 发 POST /token/reveal 取；响应也必须禁止任何缓存。
   {
     const panel = await makePanel();
     try {
-      const withToken = await fetch(`${panel.base}/api/servers/srv1?token=1`);
-      const bodyToken = await withToken.json();
+      const revealed = await fetch(`${panel.base}/api/servers/srv1/token/reveal`, { method: 'POST' });
+      const bodyToken = await revealed.json();
       check(
-        '?token=1 才返回 token（默认不返回）',
+        'POST /token/reveal 才返回 token',
         bodyToken.token === 'SECRET-AGENT-TOKEN',
         JSON.stringify(bodyToken.token),
       );
       check(
         '回 token 的响应带 Cache-Control: no-store',
-        /no-store/.test(withToken.headers.get('cache-control') || ''),
-        `Cache-Control=${withToken.headers.get('cache-control')}`,
+        /no-store/.test(revealed.headers.get('cache-control') || ''),
+        `Cache-Control=${revealed.headers.get('cache-control')}`,
       );
 
       const plain = await fetch(`${panel.base}/api/servers/srv1`);
       const bodyPlain = await plain.json();
-      check('不带 ?token=1 时不回 token', bodyPlain.token === undefined, JSON.stringify(bodyPlain.token));
+      check('普通 GET 不回 token', bodyPlain.token === undefined, JSON.stringify(bodyPlain.token));
+      const legacy = await fetch(`${panel.base}/api/servers/srv1?token=1`);
+      const bodyLegacy = await legacy.json();
+      check('旧的 ?token=1 不再泄露 token', bodyLegacy.token === undefined, JSON.stringify(bodyLegacy.token));
     } finally {
       await panel.close();
     }
@@ -706,6 +709,152 @@ function jsonPost(base, p, body, headers = {}) {
     } finally {
       hubResponder = null;
       await panel.close();
+    }
+  }
+
+  // ================= 遗留审计项：设置域名校验 / 自定义核心 URL 下载边界 =================
+  {
+    // —— normalizePanelDomain：允许域名/URL，拒绝伪协议、凭据、路径、参数 ——
+    for (const [input, want] of [
+      ['', ''],
+      ['panel.example.com', 'panel.example.com'],
+      ['https://panel.example.com', 'https://panel.example.com'],
+      ['https://panel.example.com/', 'https://panel.example.com'],
+      ['panel.example.com:8443', 'panel.example.com:8443'],
+      ['http://192.168.1.2:3080', 'http://192.168.1.2:3080'],
+    ]) {
+      const d = normalizePanelDomain(input);
+      check(`域名校验：接受 ${JSON.stringify(input)}`, d.ok && d.value === want, JSON.stringify(d));
+    }
+    for (const bad of [
+      'javascript:alert(1)',
+      'https://panel.example.com/path',
+      'https://user:pass@panel.example.com',
+      'ftp://panel.example.com',
+      'panel example.com',
+      'https://panel.example.com?a=1',
+      'https://',
+    ]) {
+      check(`域名校验：拒绝 ${JSON.stringify(bad)}`, normalizePanelDomain(bad).ok === false, JSON.stringify(normalizePanelDomain(bad)));
+    }
+
+    const panel = await makePanel();
+    try {
+      const putSettings = (domain) =>
+        fetch(`${panel.base}/api/settings`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ domain }),
+        });
+      const bad = await putSettings('javascript:alert(1)');
+      const badBody = await bad.json().catch(() => ({}));
+      check(
+        'PUT /settings 拒绝非法 domain（400 settings.domain-invalid）',
+        bad.status === 400 && badBody.code === 'settings.domain-invalid',
+        `status=${bad.status} code=${badBody.code}`,
+      );
+      const good = await putSettings('https://panel.example.com/');
+      check('PUT /settings 接受合法 domain', good.status === 200, `status=${good.status}`);
+      await good.text();
+    } finally {
+      await panel.close();
+    }
+
+    // —— 自定义核心 URL：初始解析就拒绝链路本地目标，仅接受 http(s) ——
+    const capture = async (fn) => {
+      try {
+        await fn();
+        return null;
+      } catch (e) {
+        return e;
+      }
+    };
+    const p2 = await makePanel();
+    const dl = p2.internal && p2.internal.download;
+    try {
+      check('测试钩子暴露下载安全组件', !!dl && typeof dl.downloadFilePanel === 'function');
+      check('面板代下默认大小上限为 1GB', dl.maxBytes() === 1024 * 1024 * 1024, String(dl.maxBytes()));
+      const metaErr = await capture(() =>
+        dl.panelResolvePlanOfficial({ source: 'url', url: 'http://169.254.169.254/latest/meta-data' }),
+      );
+      check('自定义核心 URL：拒绝云元数据地址', !!metaErr && /链路本地/.test(metaErr.message), metaErr && metaErr.message);
+      const ftpErr = await capture(() =>
+        dl.panelResolvePlanOfficial({ source: 'url', url: 'ftp://example.com/server.jar' }),
+      );
+      check('自定义核心 URL：拒绝非 http(s) 协议', !!ftpErr && /无效的核心下载 URL/.test(ftpErr.message), ftpErr && ftpErr.message);
+      const okPlan = await dl.panelResolvePlanOfficial({ source: 'url', url: 'https://example.com/server.jar' });
+      check('自定义核心 URL：合法地址仍可用', okPlan.kind === 'direct' && okPlan.url === 'https://example.com/server.jar', JSON.stringify(okPlan));
+
+      // —— downloadFilePanel：本地 HTTP 服务验证大小上限 + 重定向逐跳校验 ——
+      const fs = require('fs');
+      const os = require('os');
+      const http = require('http');
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blocknexus-dl-'));
+      const srv = http.createServer((req, res) => {
+        if (req.url === '/ok') {
+          res.writeHead(200, { 'Content-Length': '5' });
+          res.end('hello');
+        } else if (req.url === '/big-header') {
+          res.writeHead(200, { 'Content-Length': '99999' });
+          res.end('x');
+        } else if (req.url === '/big-stream') {
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+          for (let i = 0; i < 8; i++) res.write(Buffer.alloc(512));
+          res.end();
+        } else if (req.url === '/redirect-meta') {
+          res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data' });
+          res.end();
+        } else if (req.url === '/redirect-file') {
+          res.writeHead(302, { Location: 'file:///etc/passwd' });
+          res.end();
+        } else if (req.url === '/redirect-ok') {
+          res.writeHead(302, { Location: '/ok' });
+          res.end();
+        } else {
+          res.writeHead(404);
+          res.end();
+        }
+      });
+      await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+      const base = `http://127.0.0.1:${srv.address().port}`;
+      try {
+        const okDest = path.join(dir, 'ok.bin');
+        await dl.downloadFilePanel(`${base}/ok`, okDest, null, 5000, 1024);
+        check('下载器：正常下载落盘内容正确', fs.readFileSync(okDest, 'utf8') === 'hello');
+
+        const bigHeaderDest = path.join(dir, 'big-header.bin');
+        const bigHeaderErr = await capture(() =>
+          dl.downloadFilePanel(`${base}/big-header`, bigHeaderDest, null, 5000, 1024),
+        );
+        check('下载器：Content-Length 超限直接拒绝', !!bigHeaderErr && /过大/.test(bigHeaderErr.message), bigHeaderErr && bigHeaderErr.message);
+        check('下载器：超限不留下半成品文件', !fs.existsSync(bigHeaderDest));
+
+        const bigStreamErr = await capture(() =>
+          dl.downloadFilePanel(`${base}/big-stream`, path.join(dir, 'big-stream.bin'), null, 5000, 1024),
+        );
+        check('下载器：无 Content-Length 的流式超限也中断', !!bigStreamErr && /过大/.test(bigStreamErr.message), bigStreamErr && bigStreamErr.message);
+
+        const metaRedirectErr = await capture(() =>
+          dl.downloadFilePanel(`${base}/redirect-meta`, path.join(dir, 'meta.bin'), null, 5000, 1024),
+        );
+        check('下载器：重定向到云元数据地址被拒绝（逐跳校验）', !!metaRedirectErr && /链路本地/.test(metaRedirectErr.message), metaRedirectErr && metaRedirectErr.message);
+
+        const fileRedirectErr = await capture(() =>
+          dl.downloadFilePanel(`${base}/redirect-file`, path.join(dir, 'file.bin'), null, 5000, 1024),
+        );
+        check('下载器：重定向到非 http(s) 协议被拒绝', !!fileRedirectErr && /只支持 http\(s\)/.test(fileRedirectErr.message), fileRedirectErr && fileRedirectErr.message);
+
+        const redirectDest = path.join(dir, 'redirect-ok.bin');
+        await dl.downloadFilePanel(`${base}/redirect-ok`, redirectDest, null, 5000, 1024);
+        check('下载器：正常的 http 重定向仍可跟随', fs.readFileSync(redirectDest, 'utf8') === 'hello');
+      } finally {
+        await new Promise((resolve) => srv.close(resolve));
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {}
+      }
+    } finally {
+      await p2.close();
     }
   }
 

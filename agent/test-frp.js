@@ -98,11 +98,11 @@ async function main() {
         'network.frp-server-required',
     );
     ok(
-      '自建模式没代理 → 报错',
+      '自建模式保存设置时允许代理列表暂空（之后由实例页绑定）',
       frp.normalizeConfig(
         { enabled: true, mode: 'upstream', binaryPath: 'x', upstream: { serverAddr: 'a' } },
         {},
-      ).error === 'network.frp-proxies-required',
+      ).error === undefined,
     );
     ok(
       '代理端口非法 → 报错',

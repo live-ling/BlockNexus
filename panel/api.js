@@ -44,6 +44,44 @@ function __setTestHook(hook) {
   pendingTestHook = hook;
 }
 
+/**
+ * 规范化并校验「公网访问」设置里的面板地址（用于通知/找回邮件中的链接文案）。
+ * 允许界面提示的两种写法：裸主机名（可带端口）或 http(s):// 开头的 URL。
+ * 拒绝凭据、路径、查询串与其它协议——这个值不是远程请求目标，只用于生成展示地址，
+ * 无校验地存盘会让伪造的值进入邮件/前端链接（审计 R3）。
+ * @returns {{ok: boolean, value: string}}
+ */
+function normalizePanelDomain(raw) {
+  const v = String(raw == null ? '' : raw).trim().replace(/\/+$/, '');
+  if (!v) return { ok: true, value: '' };
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(v);
+  // 没有 :// 的裸写法只允许 host[:port]；不能把 "https:" / "javascript:..." 这样的
+  // scheme 片段当成主机名（否则 'https:' 会被补成 https://https: 而通过校验）。
+  if (!hasScheme && /^[a-z][a-z0-9+.-]*:/i.test(v) && !/^[^/\s:]+:\d+$/.test(v)) {
+    return { ok: false, value: '' };
+  }
+  const withScheme = hasScheme ? v : 'https://' + v;
+  let u;
+  try {
+    u = new URL(withScheme);
+  } catch {
+    return { ok: false, value: '' };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return { ok: false, value: '' };
+  if (u.username || u.password || u.search || u.hash) return { ok: false, value: '' };
+  if (u.pathname && u.pathname !== '/') return { ok: false, value: '' };
+  if (
+    !u.hostname ||
+    !/^[a-z0-9.-]+$/i.test(u.hostname) ||
+    u.hostname.startsWith('.') ||
+    u.hostname.endsWith('.') ||
+    u.hostname.includes('..')
+  ) {
+    return { ok: false, value: '' };
+  }
+  return { ok: true, value: v };
+}
+
 // 面板版本：读 package.json（/api/me、/api/version 共用）
 const APP_VERSION = (() => {
   try { return require('../package.json').version || '0.0.0'; } catch { return '0.0.0'; }
@@ -1111,8 +1149,7 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
     // ⚠ 关于这条分支的准确状态（审计报告曾判它为「死代码、永远不可达」，**该判断有误**）：
     //   · 生产代码里确实**没有任何写入点**——没有哪条路径会创建 panel.resetToken；
     //   · 但 agent/e2e-reset-code.js 的 T14 会写入它并断言该路径可用，
-    //     所以它是**被测试覆盖的兼容路径**，不是死代码，删掉会连带删掉 T14 与
-    //     docs/blocknexus-current-state.md 里的说明。
+    //     所以它是**被测试覆盖的兼容路径**，不是死代码，删掉会连带删掉 T14。
     //   · 实际不可达性来自「没有写入点」，而不是代码本身不可执行：
     //     要激活它必须先能手改 config.json —— 那时攻击者已经拿到主机权限。
     // 结论：保留，并把状态写清楚，避免后人误以为是第二条改密通道（也避免误删）。
@@ -1178,6 +1215,13 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
         clearOfflineTracking,
         sendOfflineMail,
         limits: { OFFLINE_GRACE, OFFLINE_MIN_GAP, OFFLINE_REMIND },
+      },
+      // 面板代下下载器的安全边界（大小上限 / 每跳目标校验），给测试直接注入本地
+      // HTTP 服务验证（生产进程不暴露，pendingTestHook 恒为 null）
+      download: {
+        downloadFilePanel,
+        panelResolvePlanOfficial,
+        maxBytes: () => MAX_PANEL_DOWNLOAD_BYTES,
       },
     });
   }
@@ -1800,12 +1844,12 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
         warnings: (pre.warnings || []).map((w) => w.text || w.code),
       });
       try {
-        await downloadFilePanel(asset.url, zip, (got, total) => setUpdate({ progress: got, total: total || asset.size }), 600000);
+        await downloadFilePanel(asset.url, zip, (got, total) => setUpdate({ progress: got, total: total || asset.size }), 600000, MAX_UPDATE_BYTES);
       } catch (firstErr) {
         // 同一 URL 重试一次：到 GitHub/CDN 的瞬时断流很常见；仍失败才报错
         console.warn('[update] 下载失败，重试一次：', firstErr && firstErr.message ? firstErr.message : String(firstErr));
         setUpdate({ progress: 0, total: asset.size });
-        await downloadFilePanel(asset.url, zip, (got, total) => setUpdate({ progress: got, total: total || asset.size }), 600000);
+        await downloadFilePanel(asset.url, zip, (got, total) => setUpdate({ progress: got, total: total || asset.size }), 600000, MAX_UPDATE_BYTES);
       }
       const st = fs.statSync(zip);
       if (st.size > MAX_UPDATE_BYTES) throw new Error(t('update.asset-too-large', { limit: Math.round(MAX_UPDATE_BYTES / 1048576) }));
@@ -2102,7 +2146,9 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
 
     // —— 公网域名（用于找回密码链接与邮件里的面板地址；SSL 由 nginx 等反代负责）——
     if (b.domain !== undefined) {
-      st.domain = String(b.domain).trim().replace(/\/+$/, '');
+      const d = normalizePanelDomain(b.domain);
+      if (!d.ok) return fail(res, 'settings.domain-invalid');
+      st.domain = d.value;
     }
 
     // —— 管理员邮箱 ——
@@ -2278,20 +2324,31 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
     res.json(sanitize(server, { revealToken: true }));
   });
 
-  router.get('/servers/:id', (req, res) => {
-    const server = requireServer(req, res);
-    if (!server) return;
-    const revealToken = req.query.token === '1';
-    // 回凭据的响应**禁止任何缓存**：Agent token 等价于该服务器的登录凭据，
-    // 一旦被浏览器/中间代理缓存，就可能被后续请求或他人取到。
-    // 其余端点已经有 no-cache 之类的处理，这一条是最需要它的。
-    if (revealToken) res.setHeader('Cache-Control', 'no-store');
-    // 与列表接口一致：附上面板随附的 Agent 版本与自动更新状态（设置页的版本比对要用）
-    res.json({
+  /** 与列表接口一致：附上面板随附的 Agent 版本与自动更新状态（设置页的版本比对要用） */
+  function serverDetail(server, revealToken) {
+    return {
       ...sanitize(server, { revealToken }),
       agentBundled: BUNDLED_AGENT_VERSION,
       agentUpdate: agentUpdateState.get(server.id) || null,
-    });
+    };
+  }
+
+  router.get('/servers/:id', (req, res) => {
+    const server = requireServer(req, res);
+    if (!server) return;
+    // 普通 GET 永远不回 token。凭据只走专用 POST（见下方），避免 ?token=1 进
+    // 反代访问日志 / 浏览器历史 / Referer，也避免读接口被打成「带凭据的 GET」。
+    res.json(serverDetail(server, false));
+  });
+
+  // 查看 Agent Token / 拼手动安装命令时才显式取凭据：写方法 + 禁缓存，
+  // 不把开关放在 URL query 里（审计 R3：GET /servers/:id?token=1 会留下日志痕迹）。
+  router.post('/servers/:id/token/reveal', (req, res) => {
+    const server = requireServer(req, res);
+    if (!server) return;
+    // Agent token 等价于该服务器的登录凭据：回凭据的响应禁止任何缓存。
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(serverDetail(server, true));
   });
 
   router.put('/servers/:id', (req, res) => {
@@ -3157,7 +3214,14 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
   /** 官方源解析（panelResolvePlan 主体） */
   async function panelResolvePlanOfficial({ source, version, build, url }) {
     if (source === 'url') {
-      if (!/^https?:\/\/.+/i.test(String(url || ''))) throw new Error('无效的核心下载 URL');
+      let u;
+      try {
+        u = new URL(String(url || ''));
+      } catch {
+        throw new Error('无效的核心下载 URL');
+      }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('无效的核心下载 URL');
+      assertRemoteTargetAllowed(u);
       return { kind: 'direct', url: String(url), fileName: 'server.jar' };
     }
     if (source === 'paper' || source === 'folia') {
@@ -3267,33 +3331,95 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
     throw new Error('未知核心类型: ' + source);
   }
 
-  /** 面板侧流式下载（带重定向与 UA），与 Agent 端 downloadToFile 等价 */
-  function downloadFilePanel(urlStr, dest, onProgress, timeoutMs = 60000) {
+  // 面板代下只用于服务器核心（server.jar / 安装器），1GB 已经远超正常产物大小；
+  // 它仍然走用户可配置的 URL / 重定向链，不能无上限把磁盘写满（审计 R3）。
+  const MAX_PANEL_DOWNLOAD_BYTES = 1024 * 1024 * 1024;
+
+  /** 面板侧流式下载（带重定向与 UA），与 Agent 端 downloadToFile 等价。
+   *  每一跳都做协议 + SSRF 目标校验，并按字节/Content-Length 双重限额。 */
+  function downloadFilePanel(urlStr, dest, onProgress, timeoutMs = 60000, maxBytes = MAX_PANEL_DOWNLOAD_BYTES) {
     return new Promise((resolve, reject) => {
-      const get = (u, redirects) => {
-        const mod = u.startsWith('https') ? require('https') : require('http');
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        try {
+          fs.rmSync(dest, { force: true });
+        } catch {}
+        reject(err);
+      };
+      const get = (rawUrl, redirects) => {
+        let u;
+        try {
+          u = rawUrl instanceof URL ? rawUrl : new URL(String(rawUrl));
+        } catch {
+          return fail(new Error('无效的下载地址'));
+        }
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+          return fail(new Error('只支持 http(s) 下载地址'));
+        }
+        try {
+          assertRemoteTargetAllowed(u);
+        } catch (e) {
+          return fail(e);
+        }
+        const mod = u.protocol === 'https:' ? require('https') : require('http');
         const req = mod.get(u, { headers: { 'User-Agent': HTTP_UA } }, (res) => {
           if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
             res.resume();
-            if (redirects > 5) return reject(new Error('重定向过多'));
-            return get(new URL(res.headers.location, u).toString(), redirects + 1);
+            if (redirects >= 5) return fail(new Error('重定向过多'));
+            let next;
+            try {
+              next = new URL(res.headers.location, u).toString();
+            } catch {
+              return fail(new Error('无效的重定向地址'));
+            }
+            return get(next, redirects + 1);
           }
           if (res.statusCode !== 200) {
             res.resume();
-            return reject(new Error('HTTP ' + res.statusCode + ': ' + u));
+            return fail(new Error('HTTP ' + res.statusCode + ': ' + u));
           }
           const total = Number(res.headers['content-length'] || 0);
+          if (Number.isFinite(total) && total > maxBytes) {
+            res.resume();
+            return fail(new Error(`下载内容过大（超过 ${Math.round(maxBytes / 1048576)}MB 上限），已中断`));
+          }
           let got = 0;
-          const out = require('fs').createWriteStream(dest);
+          let out;
+          try {
+            out = fs.createWriteStream(dest);
+          } catch (e) {
+            res.resume();
+            return fail(e);
+          }
           res.on('data', (c) => {
             got += c.length;
+            if (got > maxBytes) {
+              // 先 fail（会置 settled）再 destroy：destroy 可能同步触发 aborted/error，
+              // 若不先 settle，错误文案会被「下载连接中断」覆盖，看不到真正原因。
+              fail(new Error(`下载内容过大（超过 ${Math.round(maxBytes / 1048576)}MB 上限），已中断`));
+              try {
+                res.destroy();
+              } catch {}
+              try {
+                out.destroy();
+              } catch {}
+              return;
+            }
             if (total && onProgress) onProgress(got, total);
           });
+          res.on('error', fail);
+          res.on('aborted', () => fail(new Error('下载连接中断')));
+          out.on('error', fail);
+          out.on('finish', () => {
+            if (settled) return;
+            settled = true;
+            resolve(dest);
+          });
           res.pipe(out);
-          out.on('error', reject);
-          out.on('finish', () => resolve(dest));
         });
-        req.on('error', (e) => reject(new Error((e.message || '网络错误') + ' — ' + u)));
+        req.on('error', (e) => fail(new Error((e.message || '网络错误') + ' — ' + u)));
         req.setTimeout(timeoutMs, () => req.destroy(new Error('下载超时')));
       };
       get(urlStr, 0);
@@ -5474,13 +5600,14 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
 
       let restarted = false;
       let error = '';
-      if (frpMgr.running()) {
-        try {
-          await frpMgr.restart(cfg);
-          restarted = true;
-        } catch (e) {
-          error = e.message;
-        }
+      try {
+        // 设置页保存时允许代理列表为空；第一次在实例页绑定后从这里启动/重启 frpc，
+        // 不需要用户再回设置页手点一次「启动」。
+        if (frpMgr.running()) await frpMgr.restart(cfg);
+        else await frpMgr.start(cfg);
+        restarted = true;
+      } catch (e) {
+        error = e.message;
       }
       res.json({ ok: true, restarted, error, ...(await frpInstanceInfo(server, req.params.name)) });
     } catch (e) {
@@ -5781,4 +5908,12 @@ function createApi(config, hub, bus, limiterOpts = {}, opts = {}) {
   return router;
 }
 
-module.exports = { createApi, __setTestHook, langOf, readBodyCapped, MAX_REMOTE_BODY, assertRemoteTargetAllowed };
+module.exports = {
+  createApi,
+  __setTestHook,
+  langOf,
+  readBodyCapped,
+  MAX_REMOTE_BODY,
+  assertRemoteTargetAllowed,
+  normalizePanelDomain,
+};
