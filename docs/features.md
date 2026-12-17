@@ -39,7 +39,7 @@
 
 - 实例参数（核心 / 版本 / 内存 / 端口 / 实例名 / 正版验证 / MOTD）**直接展开**在弹窗里，不需要先点开折叠面板；留空就是按机器资源自动算；
 - 进度实时显示在弹窗里（关掉弹窗任务照常在后台跑，服务器卡片显示「Agent 安装中」）；全程通常 1–3 分钟，Forge/NeoForge 或慢速网络更久；
-- 远程机器要连得上：默认「面板连 Agent」，需在安全组/防火墙放行 Agent 端口（默认 `3099`）；面板在 NAT 后时改用「Agent 连面板」并填服务器能访问到的面板地址；
+- 远程机器要连得上：默认「面板连 Agent」，端口可在弹窗里自定义（默认 `3099`）。安装器会确认 Agent 端口真的进入监听，并尝试自动放行远程机本机的 `ufw` / `firewalld` / 1Panel（iptables）防火墙；仍连不上时再检查云安全组或其它防火墙。面板在 NAT 后时改用「Agent 连面板」并填服务器能访问到的面板地址；
 - **失败不丢记录**：服务器记录保留，弹窗给「重试 / 重装 Agent 后重试 / 删除这个服务器」；重试会**续装**上次那个实例，不会另建一个 `survival-2`。
 
 > 只想接入一台机器、暂时不建实例？用 API：`POST /api/servers` 保存服务器，再进详情页点「安装 Agent（SSH）」。面板界面只保留「快速添加」这一个入口（原来那套「添加服务器 → 验证连接 → 保存 → 再安装」已删除）。
@@ -80,7 +80,7 @@ Agent 会在上线信息（`hi`）中带上自身脚本版本；面板每次收�
 
 > 维护者发版：`portable` / `shell` / `app` 三个 zip 加 `update.json`、`update.json.sig`、`SHA256SUMS.txt` 缺一不可。流程是
 > `build-release.ps1` → `node scripts/finalize-release.js --dir <out>`（补 files + 签名 + sums）→
-> `node scripts/check-release.js --dir <out> --require-signature`（发布门禁）。详见 `scripts/` 与 `docs/panel-update-hardening-plan.md`。
+> `node scripts/check-release.js --dir <out> --require-signature`（发布门禁）。详见 `scripts/` 与 [development.md](development.md)。
 
 ### 本机服务器（host 填 127.0.0.1 / localhost）
 
@@ -113,36 +113,33 @@ Agent 会在上线信息（`hi`）中带上自身脚本版本；面板每次收�
 
 ## 页面结构
 
-前端为 **history 路由**（`/settings`、`/server/...` 等路径可直接访问与刷新；旧 `#/settings` 形式的链接进入时自动迁移）：
+前端为 **history 路由**（`/settings`、`/server/...` 等路径可直接访问与刷新；旧 `#/...` 链接进入时自动迁移）：
 
 ```
 /                               实例总览（默认落地页：所有服务器的所有游戏实例，按服务器分组）
 /instances                      同上（显式写法）
-/servers                        服务器列表（卡片：Agent 状态、系统图标+发行版、地区旗帜、
-                                CPU/内存/磁盘占用；可拖动排序）
-/settings                       面板设置（登录保护 / 公网域名 / SMTP / 通知 / AI / 版本与更新 / 关于入口）
-/about                          关于页（版本信息、开源地址与许可证、引用服务、开源依赖、声明），设置页底部进入
+/servers                        服务器列表（卡片：Agent 状态、系统/地区图标、CPU/内存/磁盘；可拖动排序）
+/settings                       面板设置（登录保护 / 公网访问 / SMTP / 通知 / AI / frp / DDNS / 更新 / 遥测）
+/about                          关于页（版本、开源地址与许可证、引用服务、依赖、声明），设置页底部进入
 /reset?token=…                  重置密码（邮件链接直达）
-/server/<id>                    服务器详情：MC 实例列表（卡片：状态、备注、版本/内存、
+/login                          登录与忘记密码（验证码 + 邮件重置链接）
+/server/<id>                    服务器详情：该服务器的 MC 实例列表（状态、备注、版本/内存、
                                 在线玩家 X/Y、运行时间、IP+连接地址，仅「启动/停止」按钮）
-/server/<id>/instance/<名称>     实例详情（全屏，不显示顶部导航）：左侧实例信息 + 大号控件，
-                                中间常驻终端（实时日志 + 指令输入，滚动条隐藏），
-                                右侧在线玩家名单（运行时，底部有「封禁目录」入口）
+/server/<id>/instance/<名称>     实例详情（全屏，不显示顶部导航）：指挥条 + 指标条 +
+                                概览 / 玩家 / 文件 / 配置与维护 4 个页签；AI 分析、Spark、地图
+                                在对应页签内以浮层打开，聊天记录在玩家页签里
 /server/<id>/settings           服务器设置：安装/重装 Agent、手动安装、系统信息（含 Agent 版本）、
                                 编辑服务器、查看 Token、删除服务器
 ```
 
-实例列表卡片点击进入实例详情页；服务器级操作全部收在「服务器设置」页，不在列表页出现。
+实例卡片点击进入实例详情页；服务器级操作收在「服务器设置」页，不在列表页出现。
 
-**实例总览**是打开面板（点左上角 logo）看到的第一个页面：把所有服务器的游戏实例按服务器分组平铺，
-一眼看到「哪些实例在跑、各有多少人」，点击卡片直接进入该实例详情。它是只读视图——启停等控制在实例详情页操作，
-避免在大视野里误触。离线或正在装 Agent 的服务器也会列出来（分组标题带状态徽章，下方注明实例信息暂不可用），
-这样服务器不会凭空从视野中消失。服务器卡片页（系统信息、内存/磁盘占用、拖动排序）在 `/servers`，从底部导航「服务器」进入。
+**实例总览**把所有服务器的游戏实例按服务器分组平铺，一眼看到「哪些实例在跑、各有多少人」，点击卡片进入详情。离线或正在装 Agent 的服务器也会列出来（分组标题带状态徽章）；服务器卡片页在 `/servers`。
 
-**服务器卡片的三个新标记**：
-- **CPU**：Agent ≥0.5.5 上报系统 CPU 占用（0–100）；旧 Agent 没有该字段时显示「—」，不冒充 0%；
-- **系统图标**：Agent 读 `/etc/os-release` 上报发行版（Ubuntu / Debian / CentOS / Fedora / Rocky / Alpine / Arch / openSUSE / Windows），卡片显示 1:1 方形品牌图标；资源已内置在 `web/public/os/`；
-- **地区旗帜**：由面板按服务器 host 调用 [ipwho.is](https://ipwho.is) 自动推断（新建与上线时各尝试一次，结果缓存 1 小时；本机与内网地址直接跳过），卡片显示对应旗帜，无需手动选择。推断只取两位国家码；没有内置旗帜图的国家与「其他」一样显示地球图标。旗帜资源内置在 `web/public/flags/`。
+**服务器卡片的标记**：
+- **CPU / 内存 / 磁盘**：Agent 上报系统 CPU 占用（0–100）与资源快照；旧 Agent 没有该字段时显示「—」；
+- **系统图标**：Agent 读 `/etc/os-release` 上报发行版（Ubuntu / Debian / CentOS / Fedora / Rocky / Alpine / Arch / openSUSE / Windows），资源在 `web/public/os/`；
+- **地区旗帜**：面板按服务器 host 调用 [ipwho.is](https://ipwho.is) 自动推断（新建与上线时尝试，缓存 1 小时；本机与内网地址跳过），资源在 `web/public/flags/`。
 
 ## 实例管理能力
 
@@ -199,10 +196,10 @@ Agent 会在上线信息（`hi`）中带上自身脚本版本；面板每次收�
 - 对解析出的 IP 做 3 秒超时的 TCP 探测，显示 `✓ IP:端口 · TCP 延迟`（绿色）或失败原因（红色，可换行完整显示）；
 - 域名可带端口（`play.example.com:25565`），协议头会被自动清理；右侧地球按钮可手动重新检测。
 
-## 网络助手（实验）：DDNS 与 frp
+## 网络助手：DDNS 与 frp
 
-> 这两个功能在 `feat/ddns-frp` 分支上实验，默认关闭。它们只服务「家里 / 公司电脑开服」的场景：
-> **DDNS 解决"公网 IP 会变"，frp 解决"根本没有公网 IP"**。CGNAT（很多家宽/公司网）下 DDNS 无效，
+> 两个功能默认关闭，已合入 `main`，服务「家里 / 公司电脑开服」的场景：
+> **DDNS 解决“公网 IP 会变”，frp 解决“根本没有公网 IP”**。CGNAT（很多家宽/公司网）下 DDNS 无效，
 > 只能用 frp 或 IPv6。
 
 **动态 DNS**（设置 → 动态 DNS）：把本机公网 IP 自动同步到 DNS 服务商。
@@ -215,11 +212,8 @@ Agent 会在上线信息（`hi`）中带上自身脚本版本；面板每次收�
 
 **frp 内网穿透**（设置 → frp 内网穿透）：面板托管**你自备的** `frpc`（不打包、不下载二进制）。
 
-- **SakuraFrp 模式**：先在 [SakuraFrp 面板](https://www.natfrp.com/) 建好隧道（类型选 TCP、本地端口填实例端口），
-  然后把**访问密钥 + 隧道 ID** 填进来，面板以 `frpc -f <密钥>:<隧道ID> -n` 启动并托管；
-  官方节点兼容上游 frpc，但更推荐用它自己分发的 frpc（有 DKC 加密等优化）；
-- **自建 frps 模式**：填 frps 地址/端口/token，以及代理列表（每行 `名称,本地端口,远程端口[,tcp|udp[,转发地址]]`），
-  面板生成 `data/frp/frpc.toml` 并用 `frpc -c` 启动；
+- **SakuraFrp**：推荐在设置页点「粘贴樱花配置」，把 [SakuraFrp 面板](https://www.natfrp.com/) 里的手动 TOML 整段粘进来——面板会导入节点地址、token、user、TLS 设置与代理项，并用上游 `frpc -c` 启动（实测上游 frpc 0.71.1 可用）。也仍保留「SakuraFrp 模式」（访问密钥 + 隧道 ID，`frpc -f <密钥>:<隧道ID> -n`，需樱花分发的 frpc）；
+- **自建 frps 模式**：填 frps 地址/端口/token 并保存启用，面板生成 `data/frp/frpc.toml` 并用 `frpc -c` 启动；**代理列表只在实例详情页的「frp 绑定」里维护**（设置页不再重复编辑，避免两处互相覆盖；设置页保存时允许列表暂空，实例页绑定后会自动启动/重启 frpc）。实例页会自动生成代理名、校验远端端口冲突；
 - **二进制放哪**：建议放在 `data/frp/bin/frpc.exe`（面板自己的数据目录，跟着便携包一起搬走；
   别放系统 `%TEMP%`，否则清临时目录/换机器就失效）。Windows Defender 常把 frpc 判成 HackTool，
   需要把该目录加入排除列表；
@@ -235,7 +229,7 @@ Agent 会在上线信息（`hi`）中带上自身脚本版本；面板每次收�
   若想保留真实 IP，需要 Velocity / BungeeCord 这类支持 PROXY protocol 的代理层，原版服务端做不到。
 
 > 安全：DDNS 的 Token、frp 的访问密钥都存在 `data/config.json`（与 SSH 密码同级别，明文）。
-> 建议用最小权限的 Token；**面板经隧道暴露到公网时必须开启登录保护**。
+> 建议用最小权限的 Token；**面板经隧道暴露到公网时必须开启登录保护**——把代理指向面板端口但未开启登录保护时，后端会直接拒绝保存/启动/导入并提示开启登录保护。
 
 ## 体验改进计划（匿名遥测，默认关闭）
 
@@ -389,6 +383,7 @@ POST /api/servers/quick-create       (快速添加：建服务器 → 装 Agent 
 POST /api/servers/:id/quick-setup    (对已有服务器重跑快速添加；install=auto|force)
 GET  /api/servers/:id/task-log?kind=install|uninstall  (任务日志与结果，刷新后重放)
 POST /api/servers/:id/install        POST /api/servers/:id/token/rotate
+POST /api/servers/:id/token/reveal   (显式取 Agent token，供 Token 弹窗/手动安装命令；禁缓存)
 POST /api/servers/:id/agent-update   (Agent 版本落后时的手动更新兜底)
 GET|POST /api/servers/:id/instances  DELETE /api/servers/:id/instances/:name
 POST /api/servers/:id/instances/:name/start|stop|restart|command
@@ -414,6 +409,7 @@ GET|PUT /api/settings/telemetry     (匿名遥测：默认关闭)
 GET  /api/settings/telemetry/preview (查看将上报的数据原样)
 POST /api/settings/telemetry/reset-id|send   (重置统计 ID / 立即发送一次)
 GET  /api/version                    (当前版本 + GitHub 最新 Release 与更新日志 + 自更新能力/推荐强度)
+GET  /api/health                     (免鉴权健康检查：version / pid；更新器专用)
 GET  /api/panel-update/status        (更新进度 / 上次结果 / 能否回滚)
 GET  /api/panel-update/preflight?version=X   (升级预览：迁移项、需重装 Agent 的服务器、是否需完整包)
 POST /api/panel-update               (应用内更新；202 受理，随后面板退出并由更新器接手)
@@ -427,7 +423,7 @@ GET  /agent.js                       (Agent 单文件下载，匿名)
 导航栏「设置」进入**独立设置页**：
 
 - **登录保护**：开关 + 用户名/密码（默认无密码；开启后所有接口需要会话）；
-- **公网访问**：绑定面板对外域名（如 `panel.example.com`）。**HTTPS 由 nginx 等反向代理负责，面板无需配置 SSL**；域名用于找回密码链接与通知邮件中的面板地址；
+- **公网访问**：绑定面板对外域名或地址（如 `panel.example.com`、`https://panel.example.com`；保存时会校验格式，不接受凭据/路径/查询参数）。**HTTPS 由 nginx 等反向代理负责，面板无需配置 SSL**；地址用于找回密码链接与通知邮件中的面板地址；
 - **SMTP 邮件**：服务器/端口/SSL 开关/用户名/授权码/发件人，可一键「保存并发送测试邮件」验证连通性（QQ/163 等邮箱使用授权码）；
 - **通知设置**：管理员邮箱 + 「服务器离线时邮件通知」+ 「恢复上线时通知」。
   降噪规则（避免抖动与长期离线刷屏）：断线后先观察 **2 分钟**，期间自行恢复则**完全不通知**；持续离线才判定为故障并发信，同一次故障**只发一封**，之后每 **24 小时**补发一封提醒；恢复邮件**只在本次故障确实发过离线通知后**才发（不会冒出一封莫名的「已恢复」）。离线邮件里同时给出「断开时间」与「判定离线」两个时刻，便于判断故障时长；

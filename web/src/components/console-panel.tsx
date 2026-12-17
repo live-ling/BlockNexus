@@ -2,8 +2,7 @@
 // 输入区样式参考 beUI agents/prompt-input：自增高输入 + 右下角圆形发送按钮
 //
 // 数据源：**唯一**是 `lib/instance-log-store.ts`（历史一次拉取 + SSE 实时追加 + 断线补偿）。
-// 本组件不再自己拉 `tail=`、不再自己订阅 SSE —— 那是改造前的双数据源病灶
-// （见 docs/instance-console-next-steps.md 的 P0-a）。
+// 本组件不再自己拉 `tail=`、不再自己订阅 SSE（避免双数据源互相覆盖）。
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref } from 'react';
 import { Eraser, Send, X } from 'lucide-react';

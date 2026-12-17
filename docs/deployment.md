@@ -1,7 +1,7 @@
 # 部署指南
 
 > 面向「把这套装到某台机器上」的步骤。功能说明见 [features.md](features.md)，开发/构建见 [development.md](development.md)，
-> 后续规划见 [iteration-roadmap.md](iteration-roadmap.md) 与 [next-optimization.md](next-optimization.md)。
+> 后续规划与已知边界见 [next-optimization.md](next-optimization.md)。
 
 ## 先选形态
 
@@ -20,7 +20,7 @@
 
 1. 从 [Releases](https://github.com/live-ling/BlockNexus/releases) 下载 `BlockNexus-<版本>-portable.zip`；
 2. **解压到任意目录**再运行（不要在压缩包里直接双击），双击 `BlockNexus.exe`；
-3. 浏览器自动/手动打开 `http://127.0.0.1:3080`，点「快速添加」。
+3. 桌面窗口会自动启动并打开面板（也可手动访问 `http://127.0.0.1:3080`），点「快速添加」。
 
 - 数据全部在解压目录的 `data/`：拷走 `data/` 就是迁移，删除整个目录就是卸载；
 - 托盘图标：左键打开应用，右键「打开应用 / 退出应用」；
@@ -96,7 +96,7 @@ curl -s http://127.0.0.1:3080/api/me      # 验证
 
 1. 远程机准备：SSH 可达、root/sudo、systemd、能联网装 Node（面板会代装）；
 2. 面板「快速添加」填：主机/IP、SSH 端口、用户、密码或私钥；
-3. 端口方向（默认「面板连 Agent」）：Agent 监听 `3099`，需要**面板能连到远程 3099**（安全组/防火墙放行）；
+3. 端口方向（默认「面板连 Agent」）：Agent 监听你配置的端口（默认 `3099`，可在快速添加里改成自定义端口），需要**面板能连到该端口**。安装器会自动确认端口真的在监听，并尝试放行远程机本机的 `ufw` / `firewalld` / 1Panel（iptables）防火墙；云服务器还要在安全组放行同一端口；
    若面板在 NAT 后，改用「Agent 连面板」并填远程机能访问到的面板地址；
 4. 装完 Agent 后再建实例、装 Java、启动。
 
@@ -104,7 +104,7 @@ curl -s http://127.0.0.1:3080/api/me      # 验证
 
 - 快速添加里填 Linux 的内网 IP（如 `192.168.1.50`）+ SSH 账号；
 - 实例页的 frp 绑定会自动把转发目标设为 `192.168.1.50`（`localIP`），前提是面板能直连该地址；
-- 公网 IP 的远程实例不走面板 frpc：那台机器应自己跑 `frpc`（后续会支持 Agent 侧 frpc）。
+- 公网 IP 的远程实例不走面板 frpc：那台机器应自己跑 `frpc`；Agent 侧 frpc 仍在待办中（见 [next-optimization.md](next-optimization.md)）。
 
 ---
 
@@ -143,9 +143,10 @@ node panel/server.js --host 127.0.0.1 --trust-proxy 1 --secure-cookies
    文件权限收紧到 600，机器本身要可信；
 3. 反代必须 `--trust-proxy`，否则限流可被一个人打满；
 4. 用 frp 把面板端口映射到公网前，**先确认登录保护已开**；
-5. Agent 以 root/systemd 默认身份运行，MC 实例共享该权限；
+5. Agent 以 root/systemd 默认身份运行，MC 实例共享该权限（目前没有降权/沙箱；见 next-optimization.md）；
 6. 聊天记录与玩家统计是明文隐私数据（`<实例>/.blocknexus-data/`，0700/0600），注意备份去向；
-7. 备份文件可能包含存档与配置，异地存放时自行加密。
+7. 备份文件可能包含存档与配置，异地存放时自行加密；
+8. 远程安装会自动放行的是**远程机本机防火墙**；云服务器安全组、机房防火墙仍要你自己确认。
 
 ---
 

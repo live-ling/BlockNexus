@@ -1,109 +1,55 @@
 # BlockNexus
 
-一个用于管理 Minecraft 服务器的网页面板。支持一键开服、实例管理、玩家管理、备份与定时、网络穿透等完整功能。
+一个管理 Minecraft 服务器的本地面板：Windows 桌面外壳 / 浏览器打开面板，通过 SSH 把 Agent 装到 Linux 服务器（也可面板同机托管），在网页上完成开服、实例与文件管理、玩家/备份/定时任务，以及可选的 DDNS 与 frp。
 
-## 功能特性
+## 30 秒上手
 
-### 核心功能
-- **一键开服**：自动安装 Agent → 创建实例 → 安装 Java → 启动服务器，进度实时可见
-- **实例管理**：启动/停止/重启、实时控制台、文件管理、Mod 启停、`server.properties` 可视化编辑、插件配置
-- **玩家管理**：在线名单、在线时长统计、聊天记录、踢出/封禁/OP、封禁目录
-- **备份与定时**：手动/定时备份、自动重启、崩溃重启
-
-### 网络功能
-- **DDNS**：支持 Cloudflare、DNSPod、DuckDNS、Callback
-- **frp 内网穿透**：实例页直接绑定公网端口
-
-### 跨平台与运维
-- **Windows 全静默托管**：不弹 cmd 窗口
-- **Linux/Windows 双平台**：Java 多版本管理
-- **自动升级**：Agent 自动升级、面板应用内更新（保留 `data/`）
-- **离线通知**：邮件通知
-- **AI 日志分析**：实例详情页 AI 分析
-
-## 快速开始
-
-### Windows（推荐）
+### Windows 便携包（推荐）
 
 1. 从 [Releases](https://github.com/live-ling/BlockNexus/releases) 下载 `BlockNexus-<版本>-portable.zip`
-2. 解压到任意目录（不要在压缩包里直接运行）
-3. 双击 `BlockNexus.exe`
-4. 浏览器打开 `http://127.0.0.1:3080`
+2. **解压到任意目录**（不要在压缩包里直接运行），双击 `BlockNexus.exe`
+3. 桌面窗口会自动启动并打开面板；需要手动访问时用 `http://127.0.0.1:3080`
 
 ### 从源码运行
 
 ```bash
-# 克隆项目
 git clone https://github.com/live-ling/BlockNexus.git
 cd BlockNexus
-
-# 安装依赖并构建前端
 npm install && npm run build:web
-
-# 启动面板
-node panel/server.js
-# 访问 http://127.0.0.1:3080
+node panel/server.js        # http://127.0.0.1:3080
 ```
+
+需要 Node.js >= 18。Linux 下还可以用 systemd 托管，见[部署指南](docs/deployment.md)。
+
+## 能做什么
+
+- **快速添加**：填 SSH 地址即可安装 Agent；可选同时创建并启动实例（默认只装 Agent）。安装器会检测 Node、注册 systemd、确认端口真正监听，并自动放行本机 `ufw` / `firewalld` / 1Panel（iptables）防火墙中的 Agent 端口；仍连不上时再检查云安全组。
+- **实例管理**：创建/启动/停止/重启、实时控制台与指令、Java 多版本、核心下载与面板代下、`server.properties` 可视化编辑、Mod 与插件配置、Spark 性能诊断、世界地图。
+- **日常运维**：文件管理（分块续传 / SFTP 直传 / 压缩解压）、玩家统计与聊天记录、封禁目录、备份与恢复、定时备份/重启、崩溃重启、邮件通知。
+- **网络与更新**：DDNS（Cloudflare / DNSPod / DuckDNS / Callback）、frp 内网穿透（SakuraFrp 配置导入 / 自建 frps）、Agent 自动更新、面板应用内更新（签名清单 + 回滚）。
+- **可选匿名遥测**（默认关闭）：只上报版本、系统、计数与错误码，不包含服务器地址、文件名或日志正文。
 
 ## 使用模式
 
 | 场景 | 部署方式 | 说明 |
-|------|---------|------|
+|---|---|---|
 | 本地 Windows 开服 | 便携包，双击即用 | 面板与 MC 同一台机器 |
 | 本地或云端 Linux | 源码 + systemd | 同机开服 |
-| 面板本地、MC 远程 | 「快速添加」填 SSH | Agent 自动安装到远程 Linux |
+| 面板本地、MC 远程 | 「快速添加」填 SSH | Agent 自动安装到远程 Linux；端口可自定义（默认 3099） |
 
-## 项目结构
+## 安全三句话
 
-```
-BlockNexus/
-├── panel/           # 面板后端 (Node.js + Express)
-│   ├── api.js       # REST API 路由
-│   ├── agentlink.js # Agent 连接管理
-│   ├── config.js    # 配置管理
-│   ├── ddns.js      # DDNS 逻辑
-│   ├── frp.js       # frp 内网穿透
-│   └── server.js    # 主入口
-├── agent/           # Agent 程序 (Node.js)
-│   ├── src/         # 源代码
-│   │   ├── agent.js # Agent 主逻辑
-│   │   ├── instance/# 实例管理
-│   │   ├── crypto.js# 加密模块
-│   │   └── ws.js    # WebSocket 协议
-│   └── build.js     # 打包脚本
-├── web/             # 前端 (React + TypeScript + Vite)
-│   ├── src/
-│   │   ├── pages/   # 页面组件
-│   │   ├── components/# UI 组件
-│   │   └── lib/     # 工具库
-│   └── package.json
-├── scripts/         # 构建与工具脚本
-│   └── tray/        # Windows 托盘程序 (C# + WebView2)
-└── docs/            # 文档
-```
-
-## 安全说明
-
-- 面板默认**无密码**，只监听 `127.0.0.1`（本地使用）
-- 对外访问必须开启登录保护，使用 `--host 0.0.0.0` 前确认已配置认证
-- 反向代理后必须加 `--trust-proxy`，否则登录限流会退化成全局限流
-- `data/config.json` 中的 SSH 密码、Agent/frp token 为明文存储，确保机器与备份可信
+- 面板默认只监听 `127.0.0.1` 且无密码；对外访问**必须**开启登录保护。
+- `data/config.json` 明文保存 SSH 密码、Agent token、frp token、SMTP/AI 密钥：收紧文件权限并只备份到可信位置。
+- 反代后要加 `--trust-proxy`；把面板经 frp 暴露到公网前，先确认登录保护已开启。
 
 ## 文档
 
-- [功能说明](docs/features.md)
-- [部署指南](docs/deployment.md)
-- [开发文档](docs/development.md)
-- [后续规划](docs/next-optimization.md)
-
-## 技术栈
-
-- **前端**：React + TypeScript + Vite + Tailwind CSS
-- **面板后端**：Node.js + Express
-- **Agent**：Node.js（打包为单文件）
-- **桌面壳**：C# + WebView2（Windows 托盘）
-- **通信协议**：WebSocket + AES-256-GCM 加密
+- [功能说明](docs/features.md) — 用户向完整功能说明与 API 一览
+- [部署指南](docs/deployment.md) — Windows 便携包 / 源码 / Linux systemd / 远程 Agent / 反代 / 安全清单
+- [开发文档](docs/development.md) — 加密通道、目录结构、构建、测试、发布门禁
+- [后续优化与已知边界](docs/next-optimization.md)
 
 ## 许可证
 
-MIT License - 详见 [LICENSE](LICENSE)
+MIT License — 详见 [LICENSE](LICENSE)

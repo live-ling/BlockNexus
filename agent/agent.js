@@ -5442,9 +5442,8 @@ __modules["src/instance/map.js"] = function (module, exports, __require, __dirna
 //
 // 职责：把实例里的世界目录找出来，按需把区域文件渲染成 PNG 并落盘缓存。
 //
-// 与 OPanel 的关键差异：**渲染在 Agent 侧做，产 PNG**，而不是把方块数据传给
-// 浏览器用 wasm 渲染。理由见 docs/p4-1-map-plan.md §2：本项目没有 Rust/wasm
-// 构建链，而 PNG 让前端零解码代码（createImageBitmap 直接用）。
+// 设计选择：**渲染在 Agent 侧做，产 PNG**，而不是把方块数据传给浏览器用 wasm 渲染。
+// 本项目没有 Rust/wasm 构建链，而 PNG 让前端零解码代码（createImageBitmap 直接用）。
 //
 // 粒度是**一个区域文件**（32×32 区块 = 512×512 像素），不是单个区块：
 // 屏幕一屏只覆盖几个区域 → 每次交互只发几个请求（单区块瓦片要上千个）。

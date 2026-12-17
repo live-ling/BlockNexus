@@ -30,11 +30,12 @@ web/           前端（Vite + React 19 + TypeScript + Tailwind 4）
   src/components/agents/    beUI agents 组件（AI 对话：PromptInput / MessageScroller / StreamingResponse 等）
   src/components/          业务组件（文件管理器 / Mod 管理 / 封禁目录 / 备份 / 控制台等）
 panel/
-  server.js     面板入口（HTTP + 静态资源 + SPA 回退 + Agent WS 升级路由 + 启动自迁移）
+  server.js     面板入口（HTTP + 静态资源 + SPA 回退 + Agent WS 升级路由 + 启动自迁移 + 安全响应头）
   config.js     data/config.json 持久化（服务器/SSH/token/登录密码/更新设置）
   crypto.js     HKDF / 握手证明 / AES-256-GCM 帧加解密
   agentlink.js  AgentHub：握手状态机、在线连接表、加密请求路由、事件转发
-  ssh.js        SSH 安装器（远程 Linux：Node 检测安装、SFTP 上传、systemd 注册、Agent 热更新）
+  ssh.js        SSH 安装器（远程 Linux：Node 检测安装、SFTP 上传、systemd 注册、Agent 热更新、
+                安装后监听确认与 ufw/firewalld/1Panel 防火墙端口放行）
   localagent.js 本机 Agent 托管（面板直接 spawn/stop 进程 + 专用目录，免 SSH/systemd）
   quick.js      快速添加的默认值推导（内存/端口/实例名/版本/Java 主版本，纯函数、可单测）
   ddns.js       动态 DNS：IP 判定/域名拆分/服务商请求构造（纯函数）+ 注入 fetch 的网络动作
@@ -98,11 +99,15 @@ node agent/test-quick-create.js   # 快速添加默认值推导（纯函数：�
 node agent/test-quick-setup.js    # 快速添加编排（真面板 API + 假 Agent，覆盖复用/续装/只装 Agent/失败分支）
 node agent/test-windows-quiet.js  # Windows 静默托管（所有 spawn 必须 windowsHide）+ Windows Java 管理能力
 node agent/test-uninstall.js      # 卸载 Agent：真起替身进程验证 stop/uninstall + 后置核验（服务/进程/目录）
+node agent/test-install-firewall.js # 远程安装：监听确认 + 放行 ufw/firewalld/1Panel（自定义端口断言）
+node agent/test-agentlink-outbound.js # AgentHub stopOutbound 后立即重建不发散成两套重连循环
 node agent/test-ddns.js           # 动态 DNS：地址判定/域名拆分/四个服务商的请求构造（假 fetch）
 node agent/test-frp.js            # frp 托管：TOML 生成/参数校验/进程早退路径（真子进程）
 ```
 
-覆盖范围：模块导入完整性、产物与源码同步 / npm 内联、启动并发去重、看门狗与备份调度规则、玩家进出与在线时长统计、聊天解析与落盘、文件操作与路径越界、面板安全与加固、错误码与中英文案成对、面板自更新与配置迁移、Anvil 解析与地图渲染、Windows 子进程静默与 Java 多版本管理、卸载的后置核验与幂等。
+覆盖范围：模块导入完整性、产物与源码同步 / npm 内联、启动并发去重、看门狗与备份调度规则、玩家进出与在线时长统计、聊天解析与落盘、文件操作与路径越界、面板安全与加固（含 token 的 POST 取用、域名校验、自定义核心 URL 的逐跳校验与大小上限）、错误码与中英文案成对、面板自更新与配置迁移、Anvil 解析与地图渲染、Windows 子进程静默与 Java 多版本管理、卸载的后置核验与幂等、远程安装监听确认与防火墙放行、AgentHub 重连状态。
+
+前端单元测试（`cd web && npm test`）覆盖纯逻辑；`safeSparkReportUrl` 等安全校验也在其中。`npm ci` 在 `web/` 下单独执行后跑 `npx oxlint` 与 `npm run build`。
 
 新增的更新相关测试：
 
