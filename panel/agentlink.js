@@ -280,10 +280,16 @@ class AgentHub extends require('events').EventEmitter {
     if (this.outbound.has(serverId)) return;
     const st = { ws: null, timer: null, delay: 3000 };
     this.outbound.set(serverId, st);
+    // 只有仍然登记在 outbound 表上的这一份状态才有权安排重连/接管连接。
+    // stopOutbound 后立刻 syncOutbound 会建一份新的 st；旧 ws 的 close / open / 握手回调
+    // 若只检查 `outbound.has(serverId)`，会替旧 st 也排一次重连 —— 两套循环互相 kick，
+    // 表现为安装完成后日志刷屏「新连接接入」。
+    const isCurrent = () => this.outbound.get(serverId) === st;
 
     const attempt = () => {
+      if (!isCurrent()) return;
       const server = this.config.getServer(serverId);
-      if (!server || !this.outbound.has(serverId)) return this.stopOutbound(serverId);
+      if (!server) return this.stopOutbound(serverId);
       const url = this.agentUrl(server);
       const ws = new WebSocket(url, {
         handshakeTimeout: 15000,
@@ -293,6 +299,12 @@ class AgentHub extends require('events').EventEmitter {
       st.ws = ws;
 
       ws.on('open', () => {
+        if (!isCurrent()) {
+          try {
+            ws.close();
+          } catch {}
+          return;
+        }
         if (!this.checkCertPin(server, ws)) {
           try {
             ws.close();
@@ -305,21 +317,30 @@ class AgentHub extends require('events').EventEmitter {
           token: Buffer.from(server.token, 'base64url'),
         })
           .then((keys) => {
+            if (!isCurrent()) {
+              try {
+                ws.close();
+              } catch {}
+              return;
+            }
             st.delay = 3000; // 成功即重置退避
             this.attach(ws, serverId, keys);
           })
           .catch((e) => {
-            logDedup('out-hs|' + serverId, `[agent-outbound] ${serverId} 握手失败: ${e.message}`);
+            if (isCurrent()) {
+              logDedup('out-hs|' + serverId, `[agent-outbound] ${serverId} 握手失败: ${e.message}`);
+            }
             try {
               ws.close();
             } catch {}
           });
       });
-      ws.on('error', (e) => logDedup('out-err|' + serverId, `[agent-outbound] ${serverId} ${e.message}`));
+      ws.on('error', (e) => {
+        if (isCurrent()) logDedup('out-err|' + serverId, `[agent-outbound] ${serverId} ${e.message}`);
+      });
       ws.on('close', () => {
-        if (st.ws !== ws) return;
+        if (!isCurrent() || st.ws !== ws) return;
         st.ws = null;
-        if (!this.outbound.has(serverId)) return;
         st.timer = setTimeout(attempt, st.delay);
         st.delay = Math.min(st.delay * 2, 30000);
       });
@@ -331,8 +352,10 @@ class AgentHub extends require('events').EventEmitter {
     const st = this.outbound.get(serverId);
     if (st) {
       clearTimeout(st.timer);
+      const ws = st.ws;
+      st.ws = null; // 先摘掉：旧 ws 的 close 事件回来时不再为旧状态安排重连
       try {
-        st.ws?.close();
+        ws?.close();
       } catch {}
     }
     this.outbound.delete(serverId);

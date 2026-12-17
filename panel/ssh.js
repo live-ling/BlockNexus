@@ -11,6 +11,12 @@ const crypto = require('crypto');
 const NODE_MIN_MAJOR = 16;
 // tarball 回退用的 Node LTS 版本（distro 源/NodeSource 都装不上时）
 const NODE_TARBALL_VERSION = 'v20.18.1';
+// 仅在服务器记录里没填端口时才用的默认值；有配置时必须用 server.agent.port
+// （用户在快速添加/服务器设置里可能改成任意自定义端口）。
+const DEFAULT_AGENT_PORT = 3099;
+function resolveAgentPort(server) {
+  return Number(server && server.agent && server.agent.port) || DEFAULT_AGENT_PORT;
+}
 
 /**
  * 校验 server.host 是合法主机名 / IP。审计 R4 报告：
@@ -375,6 +381,125 @@ async function updateAgentScript(server, log) {
   }
 }
 
+/** 本地监听地址列是否包含指定端口（兼容 ss / netstat 的 IPv4 / IPv6 写法）。 */
+function isListeningOnPort(output, port) {
+  const suffix = ':' + Number(port);
+  return String(output || '')
+    .split(/\r?\n/)
+    .some((line) => {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length < 4) return false;
+      return cols[3].endsWith(suffix);
+    });
+}
+
+/** 等 Agent 真正开始监听端口——systemd 的 start 返回成功不等于 node 进程没有立刻退出。 */
+async function waitForPortListening(conn, port, timeoutMs = 12000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const r = await run(conn, 'ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null || true');
+    if (isListeningOnPort(r.out, port)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+/**
+ * 放行 Agent 监听端口对应的本机防火墙。
+ *
+ * 为什么安装器要管这件事：默认 outbound 模式下 Agent 只监听端口、不会主动回连。
+ * 主机装了 ufw / firewalld，或 1Panel 的 iptables 防火墙时，新端口默认被拦，
+ * 安装日志刚说「安装完成」，面板却连不上——用户只能自己再去开一次防火墙。
+ * 这里只针对安装的这一个 TCP 端口追加 ACCEPT 规则，不动其它规则：
+ *   · ufw：`ufw allow <port>/tcp`
+ *   · firewalld：`firewall-cmd --permanent --add-port=<port>/tcp` + `--reload`
+ *   · 1Panel（iptables 后端）：往 `1PANEL_BASIC` 链追加 ACCEPT，并按 1Panel 自己的格式
+ *     重写 `/opt/1panel/firewall/1panel_basic.rules`（它启动/重载时从这个文件恢复规则，
+ *     只改内存里的 iptables 链的话，1Panel 重启后规则会丢）。
+ *
+ * runCmd 可注入，便于单元测试不连真实服务器就能断言探测与放行的命令序列。
+ * @returns {Promise<string[]>} 本次识别到的防火墙后端（ufw / firewalld / 1panel）
+ */
+async function allowAgentPortFirewall(conn, sudo, port, log, runCmd = run) {
+  const p = Number(port);
+  if (!Number.isInteger(p) || p < 1 || p > 65535) throw new Error(`端口不合法：${port}`);
+  const sh = async (cmd) => {
+    const r = await runCmd(conn, cmd);
+    return { code: r.code, out: String(r.out || '').trim() };
+  };
+  const tail = (s) => String(s || '').trim().split(/\r?\n/).slice(-3).join('\n');
+  const handled = [];
+
+  // ufw
+  const ufw = await sh(
+    `if command -v ufw >/dev/null 2>&1; then ${sudo}ufw status 2>/dev/null | head -n 1; fi`,
+  );
+  if (/^Status:\s*active\b/im.test(ufw.out)) {
+    const r = await sh(`${sudo}ufw allow ${p}/tcp`);
+    if (r.code === 0) {
+      handled.push('ufw');
+      log(`检测到 ufw 防火墙，已放行 TCP ${p}\n`);
+    } else {
+      log(`⚠ ufw 放行 TCP ${p} 失败（exit ${r.code}）：${tail(r.out)}\n`);
+    }
+  }
+
+  // firewalld
+  const fwd = await sh(
+    `if command -v firewall-cmd >/dev/null 2>&1; then ${sudo}firewall-cmd --state 2>/dev/null || true; fi`,
+  );
+  if (/^running$/m.test(fwd.out)) {
+    const add = await sh(`${sudo}firewall-cmd --permanent --add-port=${p}/tcp`);
+    const reload = add.code === 0 ? await sh(`${sudo}firewall-cmd --reload`) : add;
+    if (add.code === 0 && reload.code === 0) {
+      handled.push('firewalld');
+      log(`检测到 firewalld 防火墙，已放行 TCP ${p}\n`);
+    } else {
+      log(`⚠ firewalld 放行 TCP ${p} 失败（exit ${add.code !== 0 ? add.code : reload.code}）：${tail(add.code !== 0 ? add.out : reload.out)}\n`);
+    }
+  }
+
+  // 1Panel 的 iptables 防火墙后端（链被 INPUT 引用才认为启用，避免只有一个遗留链时误判）
+  const onePanel = await sh(
+    `${sudo}iptables -S INPUT 2>/dev/null | grep -q -- '-j 1PANEL_BASIC' && ` +
+      `${sudo}iptables -S 1PANEL_BASIC >/dev/null 2>&1 && echo 1panel`,
+  );
+  if (onePanel.out.split(/\r?\n/).includes('1panel')) {
+    const exists = await sh(`${sudo}iptables -C 1PANEL_BASIC -p tcp --dport ${p} -j ACCEPT 2>/dev/null`);
+    if (exists.code === 0) {
+      handled.push('1panel');
+      log(`检测到 1Panel 防火墙：TCP ${p} 已放行\n`);
+    } else {
+      const add = await sh(`${sudo}iptables -A 1PANEL_BASIC -p tcp --dport ${p} -j ACCEPT`);
+      if (add.code !== 0) {
+        log(`⚠ 1Panel 防火墙放行 TCP ${p} 失败（exit ${add.code}）：${tail(add.out)}\n`);
+      } else {
+        handled.push('1panel');
+        const persist = await sh(
+          `${sudo}sh -c 'd=/opt/1panel/firewall; ` +
+            `if [ ! -d "$d" ]; then echo no-dir; exit 0; fi; ` +
+            `iptables -S 1PANEL_BASIC | grep "^-A 1PANEL_BASIC " > "$d/1panel_basic.rules.tmp" && ` +
+            `mv "$d/1panel_basic.rules.tmp" "$d/1panel_basic.rules" && echo persisted'`,
+        );
+        if (persist.out.includes('persisted')) {
+          log(`检测到 1Panel 防火墙，已放行 TCP ${p} 并更新持久化规则\n`);
+        } else if (persist.out.includes('no-dir')) {
+          log(`检测到 1Panel 防火墙，已放行 TCP ${p}（未找到默认持久化目录，1Panel 重载后可能失效）\n`);
+        } else {
+          log(`检测到 1Panel 防火墙，已放行 TCP ${p}，但持久化规则写入失败（1Panel 重启后可能失效）：${tail(persist.out)}\n`);
+        }
+      }
+    }
+  }
+
+  if (!handled.length) {
+    log(`未检测到可自动配置的本机防火墙（ufw / firewalld / 1Panel）；如面板仍连不上，请检查云安全组或其它防火墙是否放行 TCP ${p}\n`);
+  } else {
+    log('如面板仍未上线，请确认云服务器安全组是否另行拦截了该端口\n');
+  }
+  return handled;
+}
+
 // 安装/重装 agent。log(text) 用于向前端推送进度。
 async function installAgent(server, log) {
   // 纵深防御：audit R4 报告里 server.host 会被拼进远端 `sh -c` 命令。
@@ -439,7 +564,7 @@ async function installAgent(server, log) {
       server.agent.mode === 'inbound'
         ? { panel: server.agent.panelUrl, token: server.token, id: server.id }
         : {
-            listen: server.agent.port || 3099,
+            listen: resolveAgentPort(server),
             token: server.token,
             id: server.id,
             ...(tlsFingerprint ? { tls: { cert: `${dir}/cert.pem`, key: `${dir}/key.pem` } } : {}),
@@ -466,10 +591,23 @@ async function installAgent(server, log) {
     if (server.agent.mode === 'inbound') {
       log('安装完成，等待 Agent 回连面板…\n');
     } else {
-      log(
-        `安装完成。Agent 正在监听 ${server.agent.port || 3099} 端口${server.agent.tls ? '（TLS）' : ''}，` +
-          '请确认服务器安全组/防火墙已放行。\n',
-      );
+      const port = resolveAgentPort(server);
+      // 不轻信 systemctl 的退出码：进程可能刚起来就崩了。先确认端口真的在监听，
+      // 否则把服务日志尾部带进错误里，别让用户拿着「安装完成」去猜。
+      const listening = await waitForPortListening(conn, port);
+      if (!listening) {
+        const diag = hasSystemd
+          ? `${sudo}journalctl -u blocknexus-agent -n 30 --no-pager 2>/dev/null || true`
+          : `${sudo}tail -n 30 ${dir}/agent.log 2>/dev/null || true`;
+        const detail = String((await run(conn, diag)).out || '').trim();
+        throw new Error(
+          `Agent 服务已启动，但 ${port} 端口没有在监听` +
+            (detail ? `，服务日志：\n${detail.slice(-2000)}` : '（没有可用的服务日志）'),
+        );
+      }
+      log(`✓ Agent 已监听 ${port} 端口${server.agent.tls ? '（TLS）' : ''}\n`);
+      await allowAgentPortFirewall(conn, sudo, port, log);
+      log('安装完成。\n');
     }
     return { tlsFingerprint };
   } finally {
@@ -556,4 +694,16 @@ async function uninstallAgent(server, log) {
   }
 }
 
-module.exports = { installAgent, updateAgentScript, uninstallAgent, sftpUploadStream, hostKeyFingerprint, verifyHostKey };
+module.exports = {
+  installAgent,
+  updateAgentScript,
+  uninstallAgent,
+  sftpUploadStream,
+  hostKeyFingerprint,
+  verifyHostKey,
+  // 安装后置检查/防火墙放行的内部实现，导出供单元测试直接断言（不改变对外 SSH API）
+  isListeningOnPort,
+  waitForPortListening,
+  allowAgentPortFirewall,
+  resolveAgentPort,
+};
