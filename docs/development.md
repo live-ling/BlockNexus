@@ -50,7 +50,8 @@ agent/
   agent.js      零依赖单文件 Agent（自带 RFC6455 WebSocket 客户端 + 同套加密实现）——**由 build.js 生成，勿直接编辑**
   build.js      打包器：把 src/** 拼成上面的单文件产物（`npm run build:agent`；`--check` 只校验是否同步）
   src/          Agent 源码，按功能组分模块（config/crypto/ws/http/catalog/util + instance/**）
-agent-rs/       Rust 原生 Agent（M1 预览）：协议兼容的握手/加密帧、ws/wss、ping/sys.info/sys.stats/instance.list
+agent-rs/       Rust 原生 Agent（M1+M2 预览）：协议握手/加密帧、ws/wss；实例生命周期、控制台事件；
+               vanilla/paper/purpur/folia/url/upload 核心下载建实例；Linux 的 Java 列表/安装/切换/卸载
                独立 crate，尚未接入安装器；说明与构建测试见 agent-rs/README.md
                版本暂时与 Node Agent 相同（BlockNexus/0.5.6），避免被现有面板当作旧版热更成 JS
 scripts/
@@ -112,18 +113,20 @@ node agent/test-frp.js            # frp 托管：TOML 生成/参数校验/进程
 
 前端单元测试（`cd web && npm test`）覆盖纯逻辑；`safeSparkReportUrl` 等安全校验也在其中。`npm ci` 在 `web/` 下单独执行后跑 `npx oxlint` 与 `npm run build`。
 
-### Rust Agent（M1 预览，独立于 test:agent）
+### Rust Agent（M1+M2 预览，独立于 test:agent）
 
-`agent-rs/` 是原生单文件 Agent 的第一个垂直切片；它复刻同一套握手/加密帧并实现 `ping`、`sys.info`、`sys.stats`、`instance.list`。目前**没有**接入安装器或自动更新，现有 Node Agent 仍是默认；不要删除 `agent/`。
+`agent-rs/` 是原生单文件 Agent 的前两个垂直切片：复刻同一套握手/加密帧与基础 RPC，并已实现实例进程生命周期（`start/stop/restart/command/console/delete`、`console`/`instance.updated` 事件、信号退出清理）、直连核心的目录/解析/下载/建实例（vanilla/paper/purpur/folia/url/upload；`mc.versions`、`core.catalogs`、`instance.create/retry-install/reinstall`）和 Linux 的 Java 管理（`java.list/install/use/uninstall`，Temurin JRE → `/opt/blocknexus-java` + `/usr/local/bin/java`）。Fabric/Forge/NeoForge 安装器、paperclip 原版预置、镜像与哈希校验等 M2 余量及 M3–M5 见 README。目前**没有**接入安装器或自动更新，现有 Node Agent 仍是默认；不要删除 `agent/`。
 
 ```bash
-cd agent-rs && cargo test   # golden vectors（Node 生成）+ 握手/加密往返 + 配置/系统信息/实例列表
+cd agent-rs && cargo test   # 默认 15 例：golden vectors + 握手/加密往返 + 配置/系统信息/实例列表/模块校验
 cargo build                 # 生成 target/debug/blocknexus-agent[.exe]
-node ../agent-rs/tools/panel-smoke.js          # 真实 AgentHub 监听模式冒烟
-node ../agent-rs/tools/panel-connect-smoke.js  # 真实 AgentHub 入站/回连冒烟
+node ../agent-rs/tools/panel-smoke.js          # M1 真实 AgentHub 监听模式冒烟
+node ../agent-rs/tools/panel-connect-smoke.js  # M1 真实 AgentHub 入站/回连冒烟
+node ../agent-rs/tools/m2-smoke.js             # M2 假 Java 服务端：下载建实例 + 生命周期 + 控制台/事件（需 JDK）
+BLOCKNEXUS_SMOKE_NET=1 node ../agent-rs/tools/m2-smoke.js  # 可选：再加真实核心目录 API 检查
 ```
 
-Windows 上如果 `cl.exe` 因长路径报 `D8050`，可设 `CARGO_TARGET_DIR=C:\bn-agent-rs-target`（见 `agent-rs/README.md`）。后续 M2–M5（生命周期/文件/其余能力/安装器接入）见该 README 与 [next-optimization.md](next-optimization.md)。
+Windows 上如果 `cl.exe` 因长路径报 `D8050`，可设 `CARGO_TARGET_DIR=C:\bn-agent-rs-target`（见 `agent-rs/README.md`）。Linux VM 上也已用 Rust 1.100 跑过 `cargo test` 与 M2 lifecycle 冒烟（16/16，系统 Java 21）；见该 README。
 
 新增的更新相关测试：
 

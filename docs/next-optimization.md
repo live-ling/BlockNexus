@@ -10,9 +10,9 @@
 - **剩余安全审计项**：Agent token 改为通过 `POST /api/servers/:id/token/reveal` 取出（不再用 `?token=1`）；「公网访问」域名校验；面板代下核心的每一跳 URL 校验与 1GB 上限（更新包按 200MB 限额）；Spark 报告链接只允许 `https://spark.lucko.me/...`。
 - **frp 配置收口**：设置页不再编辑代理列表；代理只由实例详情页的「frp 绑定」维护，后端保留已有列表。
 
-## 正在推进：Rust Agent（M1 预览）
+## 正在推进：Rust Agent（M1+M2 预览）
 
-方向已定：**面板暂不变，只把 Agent 逐步迁到 Rust 原生静态单文件**，消除远端节点必须安装 Node 的麻烦，并减小首次安装流量/常驻内存。M1 已落地在 `agent-rs/`（独立 crate，未接入安装器）：协议兼容的握手/AES-GCM 帧、ws/wss 监听与回连、`hi` 事件、`ping` / `sys.info` / `sys.stats` / `instance.list`；与真实 Node `AgentHub` 的双向冒烟与 Node golden vectors 均已通过。安装器改造、另一版本号约定与 M2+ 能力见 `agent-rs/README.md`。现有 Node Agent 继续默认可用，直到 M5 切换。
+方向已定：**面板暂不变，只把 Agent 逐步迁到 Rust 原生静态单文件**，消除远端节点必须安装 Node 的麻烦，并减小首次安装流量/常驻内存。M1 已落地：协议兼容的握手/AES-GCM 帧、ws/wss 监听与回连、`hi` 事件与基础 RPC。**M2 已落地在 `agent-rs/`**（独立 crate，未接入安装器）：实例 `start/stop/restart/command/console/delete`、控制台与 `instance.updated` 事件、信号退出清理；`mc.versions` / `core.catalogs`、`instance.create/retry-install/reinstall` 和 vanilla/paper/purpur/folia/url/upload 的直链核心下载；Linux 的 `java.list/install/use/uninstall`（Temurin JRE → `/opt/blocknexus-java` + `/usr/local/bin/java`）。M2 余量：Fabric/Forge/NeoForge 安装器、paperclip 原版预置、镜像与哈希校验、备份/编辑等；安装器改造、另一版本号约定与 M3–M5 能力见 `agent-rs/README.md`。现有 Node Agent 继续默认可用，直到 M5 切换。
 
 ## 仍待做
 

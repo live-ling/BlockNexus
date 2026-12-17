@@ -39,7 +39,34 @@ async fn run() -> Result<()> {
         println!("运行模式: 主动连接面板 {panel}");
     }
     let agent = Arc::new(Agent::new(cfg)?);
-    agent.run().await
+    let run = agent.clone().run();
+    tokio::pin!(run);
+    let shutdown_signal = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut term) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    };
+    tokio::select! {
+        result = &mut run => result,
+        _ = shutdown_signal => {
+            println!("收到退出信号，正在停止运行中的实例…");
+            agent.manager.shutdown().await;
+            Ok(())
+        }
+    }
 }
 
 #[tokio::main]

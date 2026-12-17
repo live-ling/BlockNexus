@@ -6,6 +6,9 @@
 pub mod agent;
 pub mod config;
 pub mod crypto;
+pub mod http;
+pub mod instance;
+pub mod java;
 pub mod protocol;
 pub mod system;
 pub mod transport;

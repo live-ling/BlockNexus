@@ -6,6 +6,7 @@
 
 use crate::config::{self, Config};
 use crate::crypto::{Keys, Opener, Sealer};
+use crate::instance::InstanceManager;
 use crate::protocol;
 use crate::system;
 use crate::transport::{self, BoxedStream, WsStream};
@@ -17,7 +18,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +39,7 @@ pub struct Agent {
     pub cfg: Config,
     token_bytes: Vec<u8>,
     started: Instant,
+    pub manager: Arc<InstanceManager>,
 }
 
 impl Agent {
@@ -45,10 +47,13 @@ impl Agent {
         let token_bytes = URL_SAFE_NO_PAD
             .decode(cfg.token.trim().trim_end_matches('='))
             .context("token 不是合法的 base64url")?;
+        let (events, _) = broadcast::channel(2048);
+        let manager = InstanceManager::new(cfg.instances.clone(), events)?;
         Ok(Self {
             cfg,
             token_bytes,
             started: Instant::now(),
+            manager,
         })
     }
 
@@ -197,30 +202,39 @@ impl Agent {
         let mut opener = Opener::new(&keys.k_p2a);
         let hi = json!({
             "info": system::sys_info(&self.cfg),
-            "instances": system::instance_list(&self.cfg.instances),
+            "instances": self.manager.list(),
         });
         self.send_event(&mut ws, &mut sealer, "hi", hi).await?;
+        let mut events_rx = self.manager.subscribe();
 
         loop {
-            let next = tokio::select! {
+            tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = ws.close(None).await;
                     break;
                 }
-                item = ws.next() => item,
-            };
-            match next {
-                Some(Ok(Message::Binary(data))) => {
-                    let plain = opener.open(&data)?;
-                    let value: Value = serde_json::from_slice(&plain)?;
-                    self.handle_secure_message(&mut ws, &mut sealer, &value).await?;
+                maybe_event = events_rx.recv() => {
+                    match maybe_event {
+                        Ok(evt) => self.send_enc(&mut ws, &mut sealer, &evt).await?,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
-                Some(Ok(Message::Ping(payload))) => {
-                    let _ = ws.send(Message::Pong(payload)).await;
+                item = ws.next() => {
+                    match item {
+                        Some(Ok(Message::Binary(data))) => {
+                            let plain = opener.open(&data)?;
+                            let value: Value = serde_json::from_slice(&plain)?;
+                            self.handle_secure_message(&mut ws, &mut sealer, &value).await?;
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            let _ = ws.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => return Err(e.into()),
+                    }
                 }
-                Some(Ok(Message::Close(_))) | None => break,
-                Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(e.into()),
             }
         }
         Ok(())
@@ -259,19 +273,71 @@ impl Agent {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let params = value.get("params").cloned().unwrap_or(Value::Null);
-        let resp = match self.dispatch(action, &params) {
+        let resp = match self.dispatch(action, &params).await {
             Ok(result) => json!({ "t": "res", "id": id, "ok": true, "result": result }),
             Err(e) => json!({ "t": "res", "id": id, "ok": false, "error": e.to_string() }),
         };
         self.send_enc(ws, sealer, &resp).await
     }
 
-    fn dispatch(&self, action: &str, _params: &Value) -> Result<Value> {
+    async fn dispatch(&self, action: &str, params: &Value) -> Result<Value> {
+        let name = || -> Result<&str> {
+            params
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("缺少实例名"))
+        };
         match action {
             "ping" => Ok(json!({ "pong": true, "ts": now_ms() })),
             "sys.info" => Ok(system::sys_info(&self.cfg)),
             "sys.stats" => Ok(system::sys_stats(&self.cfg, &self.started)),
-            "instance.list" => Ok(Value::Array(system::instance_list(&self.cfg.instances))),
+            "instance.list" => Ok(Value::Array(self.manager.list())),
+            "mc.versions" => self.manager.mc_versions().await,
+            "core.catalogs" => self.manager.core_catalogs().await,
+            "instance.create" => self.manager.create(params).await,
+            "instance.retry-install" => self.manager.retry_install(name()?).await,
+            "instance.reinstall" => self.manager.reinstall(name()?, params).await,
+            "instance.start" => self.manager.start(name()?),
+            "instance.stop" => {
+                let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+                self.manager.stop(name()?, force)
+            }
+            "instance.restart" => self.manager.restart(name()?).await,
+            "instance.command" => {
+                let cmd = params.get("cmd").and_then(Value::as_str).unwrap_or("");
+                self.manager.command(name()?, cmd)
+            }
+            "instance.console" => {
+                let tail = params
+                    .get("tail")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(200)
+                    .clamp(1, 1000) as usize;
+                self.manager.console(name()?, tail)
+            }
+            "instance.delete" => {
+                let backup_first = params
+                    .get("backupFirst")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+                self.manager.delete(name()?, backup_first, force).await
+            }
+            "instance.logLine" => {
+                let text = params.get("text").and_then(Value::as_str).unwrap_or("");
+                self.manager.log_line(name()?, text)
+            }
+            "java.install" => {
+                let major = params.get("major").and_then(Value::as_u64).unwrap_or(21) as u32;
+                Ok(crate::java::start_java_install(&self.manager, major))
+            }
+            "java.list" => Ok(crate::java::list_java()),
+            "java.use" => crate::java::switch_java(
+                params.get("target").and_then(Value::as_str).unwrap_or(""),
+            ),
+            "java.uninstall" => crate::java::uninstall_java(
+                params.get("target").and_then(Value::as_str).unwrap_or(""),
+            ),
             _ => bail!("未知操作: {action}"),
         }
     }

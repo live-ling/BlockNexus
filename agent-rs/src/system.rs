@@ -6,7 +6,8 @@
 //! the existing Node Agent for now.
 
 use crate::config::{Config, AGENT_VERSION};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -51,7 +52,7 @@ fn command(program: &str) -> Command {
     Command::new(program)
 }
 
-fn java_info_from_cmd(cmd: &str) -> Option<Value> {
+pub fn java_info_from_cmd(cmd: &str) -> Option<Value> {
     let out = command(cmd).arg("-version").output().ok()?;
     let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stdout));
@@ -73,17 +74,26 @@ fn java_info_from_cmd(cmd: &str) -> Option<Value> {
     Some(json!({ "installed": true, "major": major, "raw": raw }))
 }
 
-pub fn java_info() -> Value {
-    if let Some(v) = java_info_from_cmd(java_command_name()) {
-        return v;
+/// Return a Java executable that responds to `-version` (same fallback order
+/// as the Node Agent on Linux: PATH first, then /usr/local/bin).
+pub fn find_java() -> Option<String> {
+    if java_info_from_cmd(java_command_name()).is_some() {
+        return Some(java_command_name().to_string());
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(v) = java_info_from_cmd("/usr/local/bin/java") {
-            return v;
+        if java_info_from_cmd("/usr/local/bin/java").is_some() {
+            return Some("/usr/local/bin/java".to_string());
         }
     }
-    json!({ "installed": false })
+    None
+}
+
+pub fn java_info() -> Value {
+    match find_java() {
+        Some(cmd) => java_info_from_cmd(&cmd).unwrap_or_else(|| json!({ "installed": false })),
+        None => json!({ "installed": false }),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -281,7 +291,7 @@ fn disk_stats(path: &Path) -> Option<(f64, f64)> {
         return None;
     }
     let total = (st.f_blocks as u128) * (st.f_frsize as u128);
-    let free = (st.bfree as u128) * (st.f_frsize as u128);
+    let free = (st.f_bavail as u128) * (st.f_frsize as u128);
     let gb = |n: u128| ((n as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
     Some((gb(total), gb(free)))
 }
@@ -323,207 +333,9 @@ pub fn sys_stats(cfg: &Config, started: &Instant) -> Value {
     })
 }
 
-fn meta_str(meta: &Value, key: &str, default: &str) -> String {
-    meta.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| default.to_string())
-}
-
-fn read_max_players(inst_dir: &Path) -> u64 {
-    let Ok(text) = fs::read_to_string(inst_dir.join("server.properties")) else {
-        return 20;
-    };
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("max-players=") {
-            if let Ok(n) = rest.trim().parse::<u64>() {
-                return n;
-            }
-        }
-    }
-    20
-}
-
-fn core_installed(inst_dir: &Path, meta: &Value) -> bool {
-    let launch = meta.get("launch");
-    let (file, kind) = match launch {
-        Some(v) => (
-            v.get("file").and_then(Value::as_str).unwrap_or("server.jar"),
-            v.get("kind").and_then(Value::as_str).unwrap_or("jar"),
-        ),
-        None => ("server.jar", "jar"),
-    };
-    let target = if kind == "argsfile" {
-        meta.pointer("/launch/argsFile")
-            .and_then(Value::as_str)
-            .unwrap_or(file)
-    } else {
-        file
-    };
-    inst_dir.join(target).exists()
-}
-
-fn spark_installed(inst_dir: &Path) -> bool {
-    for sub in ["mods", "plugins"] {
-        let Ok(rd) = fs::read_dir(inst_dir.join(sub)) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            let Ok(ft) = ent.file_type() else {
-                continue;
-            };
-            if !ft.is_file() {
-                continue;
-            }
-            let name = ent.file_name().to_string_lossy().to_lowercase();
-            let name = name.strip_suffix(".disabled").unwrap_or(&name);
-            if name.starts_with("spark") && name.ends_with(".jar") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn status_of(inst_dir: &Path, meta: &Value) -> &'static str {
-    match meta.get("installState").and_then(Value::as_str) {
-        Some("downloading") => "downloading",
-        Some("failed") => "failed",
-        _ => {
-            if core_installed(inst_dir, meta) {
-                "stopped"
-            } else {
-                "incomplete"
-            }
-        }
-    }
-}
-
-/// Read-only instance listing with the same computed fields the panel consumes
-/// from the Node Agent (`instance.list`). Process fields are null in M1.
-pub fn instance_list(dir: &Path) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    let Ok(rd) = fs::read_dir(dir) else {
-        return out;
-    };
-    for ent in rd.flatten() {
-        let Ok(ft) = ent.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() {
-            continue;
-        }
-        let dir_name = ent.file_name().to_string_lossy().into_owned();
-        let inst_dir = ent.path();
-        let Ok(raw) = fs::read_to_string(inst_dir.join("blocknexus.json")) else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if !meta.is_object() {
-            continue;
-        }
-        let mut obj = Map::new();
-        // Preserve extra metadata keys (forward compatibility) first, then let
-        // computed fields win, mirroring how the Node list() builds its object.
-        if let Value::Object(m) = meta.clone() {
-            obj.extend(m);
-        }
-        obj.insert(
-            "name".into(),
-            json!(meta.get("name").and_then(Value::as_str).unwrap_or(&dir_name)),
-        );
-        for (k, default) in [
-            ("version", ""),
-            ("source", "vanilla"),
-            ("build", ""),
-            ("url", ""),
-            ("note", ""),
-            ("address", ""),
-            ("error", ""),
-        ] {
-            obj.insert(k.into(), json!(meta_str(&meta, k, default)));
-        }
-        obj.entry("port".to_string()).or_insert(json!(25565));
-        obj.entry("memoryMB".to_string()).or_insert(json!(2048));
-        obj.entry("motd".to_string()).or_insert(json!("A Minecraft Server"));
-        obj.entry("onlineMode".to_string())
-            .or_insert(json!(meta.get("onlineMode").and_then(Value::as_bool).unwrap_or(true)));
-        obj.entry("createdAt".to_string())
-            .or_insert(Value::Null);
-        obj.entry("startedAt".to_string()).or_insert(Value::Null);
-        obj.insert("pid".into(), Value::Null);
-        obj.insert("maxPlayers".into(), json!(read_max_players(&inst_dir)));
-        obj.entry("watchdog".to_string()).or_insert(json!({
-            "autoRestart": false, "restartDelaySec": 5, "schedules": []
-        }));
-        obj.entry("backupSchedule".to_string())
-            .or_insert(json!({ "enabled": false, "keepCount": 0, "schedules": [] }));
-        obj.insert("status".into(), json!(status_of(&inst_dir, &meta)));
-        obj.insert("sparkInstalled".into(), json!(spark_installed(&inst_dir)));
-        let tracking = meta.get("tracking");
-        let tp = tracking
-            .and_then(|t| t.get("players"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let tc = tracking
-            .and_then(|t| t.get("chat"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        obj.insert("tracking".into(), json!({ "players": tp, "chat": tc }));
-        out.push(Value::Object(obj));
-    }
-    out.sort_by(|a, b| {
-        a.get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
-    });
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    #[test]
-    fn instance_list_computes_defaults_and_status() {
-        let root = std::env::temp_dir().join(format!(
-            "blocknexus-rs-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let inst = root.join("demo");
-        fs::create_dir_all(&inst).unwrap();
-        fs::write(
-            inst.join("blocknexus.json"),
-            r#"{"name":"demo","version":"1.21.1","source":"vanilla","port":25565,"memoryMB":512,"installState":"ready","launch":{"kind":"jar","file":"server.jar"}}"#,
-        )
-        .unwrap();
-        fs::write(inst.join("server.properties"), "max-players=30\n").unwrap();
-
-        let before = instance_list(&root);
-        assert_eq!(before.len(), 1);
-        assert_eq!(before[0]["status"], "incomplete");
-        assert_eq!(before[0]["source"], "vanilla");
-        assert_eq!(before[0]["build"], "");
-        assert_eq!(before[0]["maxPlayers"], 30);
-        assert_eq!(before[0]["onlineMode"], true);
-        assert_eq!(before[0]["tracking"]["players"], true);
-        assert_eq!(before[0]["sparkInstalled"], false);
-        assert_eq!(before[0]["pid"], Value::Null);
-
-        fs::write(inst.join("server.jar"), b"jar").unwrap();
-        let after = instance_list(&root);
-        assert_eq!(after[0]["status"], "stopped");
-
-        let _ = fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn sys_info_has_panel_contract_fields() {

@@ -143,11 +143,14 @@ async fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow::anyhow!("地址无解析结果: {host}:{port}"))
 }
 
-pub async fn connect_ws(url: &Url, insecure: bool) -> Result<WsStream> {
-    let host = url.host_str().ok_or_else(|| anyhow::anyhow!("地址缺少主机名"))?;
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| anyhow::anyhow!("地址缺少端口"))?;
+/// Connect a plain TCP stream and optionally wrap it with TLS (SNI + system
+/// WebPKI roots, or no certificate verification when `insecure` is true).
+pub(crate) async fn connect_stream(
+    host: &str,
+    port: u16,
+    tls: bool,
+    insecure: bool,
+) -> Result<BoxedStream> {
     let host_for_connect = host.trim_start_matches('[').trim_end_matches(']');
     let addr = if let Ok(ip) = host_for_connect.parse::<IpAddr>() {
         SocketAddr::new(ip, port)
@@ -158,7 +161,7 @@ pub async fn connect_ws(url: &Url, insecure: bool) -> Result<WsStream> {
         .await
         .with_context(|| format!("连接失败: {host}:{port}"))?;
     let _ = tcp.set_nodelay(true);
-    let stream: BoxedStream = if url.scheme() == "wss" {
+    if tls {
         let connector = tls_connector(insecure)?;
         let server_name = ServerName::try_from(host_for_connect.to_string())
             .with_context(|| format!("无效的 TLS 主机名: {host_for_connect}"))?;
@@ -166,11 +169,21 @@ pub async fn connect_ws(url: &Url, insecure: bool) -> Result<WsStream> {
             .connect(server_name, tcp)
             .await
             .with_context(|| format!("TLS 握手失败: {host}:{port}"))?;
-        Box::new(tls)
-    } else if url.scheme() == "ws" {
-        Box::new(tcp)
+        Ok(Box::new(tls))
     } else {
-        bail!("只支持 ws:// / wss:// 地址");
+        Ok(Box::new(tcp))
+    }
+}
+
+pub async fn connect_ws(url: &Url, insecure: bool) -> Result<WsStream> {
+    let host = url.host_str().ok_or_else(|| anyhow::anyhow!("地址缺少主机名"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("地址缺少端口"))?;
+    let stream = match url.scheme() {
+        "ws" => connect_stream(host, port, false, false).await?,
+        "wss" => connect_stream(host, port, true, insecure).await?,
+        _ => bail!("只支持 ws:// / wss:// 地址"),
     };
     let (ws, _res) = client_async(url.as_str(), stream)
         .await

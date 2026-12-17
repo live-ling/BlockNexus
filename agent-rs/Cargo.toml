@@ -3,7 +3,7 @@ name = "blocknexus-agent"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.80"
-description = "BlockNexus native Rust Agent (M1 protocol-compatible vertical slice)"
+description = "BlockNexus native Rust Agent (M1 protocol + M2 instance lifecycle/core/Java)"
 license = "MIT"
 
 [[bin]]
@@ -21,7 +21,6 @@ hmac = "0.12"
 rand = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "process", "fs"] }
