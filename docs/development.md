@@ -50,6 +50,9 @@ agent/
   agent.js      零依赖单文件 Agent（自带 RFC6455 WebSocket 客户端 + 同套加密实现）——**由 build.js 生成，勿直接编辑**
   build.js      打包器：把 src/** 拼成上面的单文件产物（`npm run build:agent`；`--check` 只校验是否同步）
   src/          Agent 源码，按功能组分模块（config/crypto/ws/http/catalog/util + instance/**）
+agent-rs/       Rust 原生 Agent（M1 预览）：协议兼容的握手/加密帧、ws/wss、ping/sys.info/sys.stats/instance.list
+               独立 crate，尚未接入安装器；说明与构建测试见 agent-rs/README.md
+               版本暂时与 Node Agent 相同（BlockNexus/0.5.6），避免被现有面板当作旧版热更成 JS
 scripts/
   panel-updater.js    自更新执行器（独立进程：快照 → 替换 → 拉起 → 健康检查 → 失败回滚）
   finalize-release.js 发布收尾（files 哈希 + update.json.sig + SHA256SUMS.txt）
@@ -108,6 +111,19 @@ node agent/test-frp.js            # frp 托管：TOML 生成/参数校验/进程
 覆盖范围：模块导入完整性、产物与源码同步 / npm 内联、启动并发去重、看门狗与备份调度规则、玩家进出与在线时长统计、聊天解析与落盘、文件操作与路径越界、面板安全与加固（含 token 的 POST 取用、域名校验、自定义核心 URL 的逐跳校验与大小上限）、错误码与中英文案成对、面板自更新与配置迁移、Anvil 解析与地图渲染、Windows 子进程静默与 Java 多版本管理、卸载的后置核验与幂等、远程安装监听确认与防火墙放行、AgentHub 重连状态。
 
 前端单元测试（`cd web && npm test`）覆盖纯逻辑；`safeSparkReportUrl` 等安全校验也在其中。`npm ci` 在 `web/` 下单独执行后跑 `npx oxlint` 与 `npm run build`。
+
+### Rust Agent（M1 预览，独立于 test:agent）
+
+`agent-rs/` 是原生单文件 Agent 的第一个垂直切片；它复刻同一套握手/加密帧并实现 `ping`、`sys.info`、`sys.stats`、`instance.list`。目前**没有**接入安装器或自动更新，现有 Node Agent 仍是默认；不要删除 `agent/`。
+
+```bash
+cd agent-rs && cargo test   # golden vectors（Node 生成）+ 握手/加密往返 + 配置/系统信息/实例列表
+cargo build                 # 生成 target/debug/blocknexus-agent[.exe]
+node ../agent-rs/tools/panel-smoke.js          # 真实 AgentHub 监听模式冒烟
+node ../agent-rs/tools/panel-connect-smoke.js  # 真实 AgentHub 入站/回连冒烟
+```
+
+Windows 上如果 `cl.exe` 因长路径报 `D8050`，可设 `CARGO_TARGET_DIR=C:\bn-agent-rs-target`（见 `agent-rs/README.md`）。后续 M2–M5（生命周期/文件/其余能力/安装器接入）见该 README 与 [next-optimization.md](next-optimization.md)。
 
 新增的更新相关测试：
 
